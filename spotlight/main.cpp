@@ -386,6 +386,7 @@ static void start_close() {
 }
 static void toggle_open() {
     if (g_visible && !g_closing) { start_close(); return; }
+    if (ui::is_fullscreen_on(nullptr)) return;
     index_apps();
     g_theme.refresh();
     g_query.clear(); g_results.clear(); g_selected = 0; g_hover_admin = -1; g_has_sel = false;
@@ -424,11 +425,12 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
             bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
             bool up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
             if (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN) {
-                if (down) { if (!g_win_down) { g_win_down = true; g_win_dirty = false; } }
-                else if (up && g_win_down) {
+                if (down) {
+                    if (!g_win_down) { g_win_down = true; g_win_dirty = ui::is_fullscreen_on(nullptr); }
+                } else if (up && g_win_down) {
                     g_win_down = false;
                     bool other = (GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState(VK_MENU) & 0x8000) || (GetAsyncKeyState(VK_SHIFT) & 0x8000);
-                    if (!g_win_dirty && !other) { tap_noop(); PostMessageW(g_hwnd, WM_USER + 42, 0, 0); }
+                    if (!g_win_dirty && !other && !ui::is_fullscreen_on(nullptr)) { tap_noop(); PostMessageW(g_hwnd, WM_USER + 42, 0, 0); }
                 }
             } else if (down && g_win_down) g_win_dirty = true;
         }

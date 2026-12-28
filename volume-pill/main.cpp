@@ -329,6 +329,7 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_ERASEBKGND: return 1;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_USER + 40: {
         read_master();
         g_last_self_ms = GetTickCount64();
@@ -341,11 +342,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (wp == VK_VOLUME_MUTE) {
             g_muted = !g_muted; if (g_ep) g_ep->SetMute(g_muted ? TRUE : FALSE, nullptr);
         }
-        open_vol(false);
+        if (!ui::is_exclusive_d3d_fullscreen()) open_vol(false);
         return 0;
     }
-    case WM_USER + 42: read_master(); open_vol(true); return 0;
-    case WM_USER + 43: read_master(); open_vol(false); return 0;
+    case WM_USER + 42: read_master(); if (!ui::is_exclusive_d3d_fullscreen()) open_vol(true); return 0;
+    case WM_USER + 43: read_master(); if (!ui::is_exclusive_d3d_fullscreen()) open_vol(false); return 0;
     case WM_TIMER: {
         ULONGLONG now = GetTickCount64();
         float dt = (now - g_last_ms) / 1000.0f; g_last_ms = now;

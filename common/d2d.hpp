@@ -125,6 +125,41 @@ inline void border_none(HWND h) { int v = (int)0xFFFFFFFEu; DwmSetWindowAttribut
 inline void disable_dwm_transitions(HWND h) { int v = 1; DwmSetWindowAttribute(h, 3, &v, 4); }
 inline void extend_glass(HWND h) { MARGINS m = { -1, -1, -1, -1 }; DwmExtendFrameIntoClientArea(h, &m); }
 
+// ---------- Fullscreen game/app detection (both exclusive D3D & borderless) ----------
+inline bool is_exclusive_d3d_fullscreen() {
+    QUERY_USER_NOTIFICATION_STATE q = QUNS_ACCEPTS_NOTIFICATIONS;
+    return SUCCEEDED(SHQueryUserNotificationState(&q)) && q == QUNS_RUNNING_D3D_FULL_SCREEN;
+}
+
+inline bool is_fullscreen_on(HWND target) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || !IsWindowVisible(fg) || IsIconic(fg)) return is_exclusive_d3d_fullscreen();
+
+    wchar_t cls[64]{};
+    GetClassNameW(fg, cls, 64);
+    if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+        wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+        wcscmp(cls, L"CppSpotlightWnd") == 0 || wcscmp(cls, L"CppVolumePillWnd") == 0 ||
+        wcscmp(cls, L"CppMediaPillWnd") == 0) {
+        return false;
+    }
+
+    HMONITOR fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    if (target) {
+        HMONITOR t_mon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+        if (fg_mon != t_mon) return false;
+    }
+
+    if (is_exclusive_d3d_fullscreen()) return true;
+
+    RECT r{};
+    if (!GetWindowRect(fg, &r)) return false;
+    MONITORINFO mi{ sizeof(mi) };
+    if (!GetMonitorInfoW(fg_mon, &mi)) return false;
+    const RECT &m = mi.rcMonitor;
+    return r.left <= m.left + 2 && r.top <= m.top + 2 && r.right >= m.right - 2 && r.bottom >= m.bottom - 2;
+}
+
 // ---------- Shared Direct2D / DirectWrite / WIC Factory ----------
 struct D2DEngine {
     ID2D1Factory *d2d = nullptr;

@@ -40,6 +40,7 @@ static MediaSnap g_snap;
 static std::atomic<int> g_pending_cmd{0}; // 1=prev,2=play/pause,3=next,4=seek
 static std::atomic<int64_t> g_pending_seek_ms{0};
 static std::atomic<bool> g_stop_worker{false};
+static std::atomic<bool> g_vis_paused{false};
 static std::mutex g_bands_mtx;
 static std::array<float, VIS_BARS> g_target_bands{};
 static HWND g_hwnd = nullptr, g_tb_hwnd = nullptr;
@@ -207,8 +208,20 @@ static void visualizer_worker() {
         float running_peak = 0.08f;
         std::array<std::complex<float>, FFT_N> buf{};
 
+        bool running = true;
         ac->Start();
         while (!g_stop_worker.load()) {
+            if (g_vis_paused.load()) {
+                if (running) {
+                    ac->Stop();
+                    running = false;
+                    std::lock_guard<std::mutex> lk(g_bands_mtx);
+                    g_target_bands.fill(0.0f);
+                }
+                Sleep(150);
+                continue;
+            }
+            if (!running) { ac->Start(); running = true; }
             UINT32 pkt = 0;
             bool got_audio = false;
             while (SUCCEEDED(cap->GetNextPacketSize(&pkt)) && pkt > 0) {
@@ -310,6 +323,7 @@ static bool g_drag_seek = false;
 static float g_drag_ratio = 0.0f;
 static int g_hover_ctrl = 0; // 1=prev,2=play,3=next
 static ULONGLONG g_last_ms = 0, g_last_input_ms = 0;
+static bool g_tb_fs_hidden = false;
 static float g_vis[VIS_BARS] = {};
 static int g_tb_w = 220;
 
@@ -330,6 +344,13 @@ static int compute_tb_width(const MediaSnap &snap) {
 static void layout_taskbar(int w) {
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!taskbar || !g_tb_hwnd) return;
+    if (ui::is_fullscreen_on(taskbar)) {
+        if (g_tb_shown) {
+            ShowWindow(g_tb_hwnd, SW_HIDE);
+            g_tb_shown = false;
+        }
+        return;
+    }
     if (GetWindowLongPtrW(g_tb_hwnd, GWLP_HWNDPARENT) != (LONG_PTR)taskbar)
         SetWindowLongPtrW(g_tb_hwnd, GWLP_HWNDPARENT, (LONG_PTR)taskbar);
     RECT tr{}; if (!GetWindowRect(taskbar, &tr)) return;
@@ -346,7 +367,7 @@ static void layout_taskbar(int w) {
     } else {
         bool above = false; int steps = 0;
         HWND hw = GetWindow(taskbar, GW_HWNDPREV);
-        while (hw && steps < 64) { if (hw == g_tb_hwnd) { above = true; break; } hw = GetWindow(hw, GW_HWNDPREV); ++steps; }
+        while (hw && steps < 256) { if (hw == g_tb_hwnd) { above = true; break; } hw = GetWindow(hw, GW_HWNDPREV); ++steps; }
         if (!above) SetWindowPos(g_tb_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
@@ -529,20 +550,39 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (hwnd == g_tb_hwnd) {
         if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         if (msg == WM_LBUTTONDOWN) { toggle_popup(false); return 0; }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     switch (msg) {
     case WM_ERASEBKGND: return 1;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_USER + 41:
+        if (ui::is_fullscreen_on(FindWindowW(L"Shell_TrayWnd", nullptr))) return 0;
         if (wp == VK_MEDIA_PLAY_PAUSE) g_play_pulse.snap(0.76f);
         g_play_pulse.target = 1.0f;
         toggle_popup(true);
         return 0;
-    case WM_USER + 42: toggle_popup(false); return 0;
+    case WM_USER + 42:
+        if (ui::is_fullscreen_on(FindWindowW(L"Shell_TrayWnd", nullptr))) return 0;
+        toggle_popup(false);
+        return 0;
     case WM_TIMER: {
         ULONGLONG now = GetTickCount64();
         float dt = (now - g_last_ms) / 1000.0f; g_last_ms = now;
+        HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (taskbar && ui::is_fullscreen_on(taskbar)) {
+            if (g_tb_shown) { ShowWindow(g_tb_hwnd, SW_HIDE); g_tb_shown = false; }
+            if (g_visible) { g_visible = g_closing = false; ShowWindow(hwnd, SW_HIDE); g_surf.close_rt(); }
+            g_vis_paused.store(true);
+            if (!g_tb_fs_hidden) { g_tb_fs_hidden = true; SetTimer(hwnd, 1, 500, nullptr); }
+            return 0;
+        }
+        if (g_tb_fs_hidden) {
+            g_tb_fs_hidden = false;
+            g_vis_paused.store(false);
+            SetTimer(hwnd, 1, 16, nullptr);
+        }
         render_taskbar(dt);
         if (g_visible) {
             POINT pt; GetCursorPos(&pt); RECT rc{};
