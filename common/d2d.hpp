@@ -268,15 +268,16 @@ struct Surface {
         poly(pts, 3, true, true, 1.0f, r, g, b, a);
     }
 
-    IDWriteTextFormat *fmt(float size, int weight, int align) {
-        uint64_t key = ((uint64_t)(uint32_t)(size * 10.0f) << 32) | ((uint64_t)(uint32_t)weight << 4) | (uint64_t)(align & 3);
+    IDWriteTextFormat *fmt_family(const wchar_t *family, float size, int weight, int align) {
+        uint64_t fh = 1469598103934665603ULL;
+        for (const wchar_t *p = family; *p; ++p) { fh ^= (uint64_t)*p; fh *= 1099511628211ULL; }
+        uint64_t key = fh ^ (((uint64_t)(uint32_t)(size * 10.0f) << 32) | ((uint64_t)(uint32_t)weight << 4) | (uint64_t)(align & 3));
         auto it = fmts.find(key);
         if (it != fmts.end()) return it->second;
         IDWriteTextFormat *f = nullptr;
-        if (FAILED(eng->dw->CreateTextFormat(L"Segoe UI Variable Text", nullptr, (DWRITE_FONT_WEIGHT)weight,
+        if (FAILED(eng->dw->CreateTextFormat(family, nullptr, (DWRITE_FONT_WEIGHT)weight,
                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"", &f)) || !f) {
-            if (FAILED(eng->dw->CreateTextFormat(L"Segoe UI", nullptr, (DWRITE_FONT_WEIGHT)weight,
-                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"", &f)) || !f) return nullptr;
+            return nullptr;
         }
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -291,6 +292,21 @@ struct Surface {
         return f;
     }
 
+    IDWriteTextFormat *fmt(float size, int weight, int align) {
+        if (auto *f = fmt_family(L"Segoe UI Variable Text", size, weight, align)) return f;
+        return fmt_family(L"Segoe UI", size, weight, align);
+    }
+
+    IDWriteTextFormat *fmt_display(float size, int weight, int align) {
+        if (auto *f = fmt_family(L"Segoe UI Variable Display", size, weight, align)) return f;
+        return fmt(size, weight, align);
+    }
+
+    IDWriteTextFormat *fmt_fluent(float size) {
+        if (auto *f = fmt_family(L"Segoe Fluent Icons", size, 400, 1)) return f;
+        return fmt_family(L"Segoe MDL2 Assets", size, 400, 1);
+    }
+
     void text(const std::wstring &s, float x, float y, float rw, float rh, float size, int weight, int align, float r, float g, float b, float a) {
         if (s.empty() || rw <= 0 || rh <= 0 || a <= 0.002f) return;
         auto *f = fmt(size, weight, align);
@@ -299,16 +315,66 @@ struct Surface {
         rt->DrawText(s.c_str(), (UINT32)s.size(), f, D2D1::RectF(x, y, x + rw, y + rh), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
-    float measure(const std::wstring &s, float size, int weight) {
-        if (s.empty()) return 0.0f;
-        auto *f = fmt(size, weight, 0);
-        if (!f) return 0.0f;
+    void text_display(const std::wstring &s, float x, float y, float rw, float rh, float size, int weight, int align, float r, float g, float b, float a) {
+        if (s.empty() || rw <= 0 || rh <= 0 || a <= 0.002f) return;
+        auto *f = fmt_display(size, weight, align);
+        if (!f) return;
+        col(r, g, b, a);
+        rt->DrawText(s.c_str(), (UINT32)s.size(), f, D2D1::RectF(x, y, x + rw, y + rh), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
+    void text_tabular(const std::wstring &s, float x, float y, float rw, float rh, float size, int weight, int align, float r, float g, float b, float a) {
+        if (s.empty() || rw <= 0 || rh <= 0 || a <= 0.002f) return;
+        auto *f = fmt(size, weight, align);
+        if (!f) return;
+        IDWriteTextLayout *layout = nullptr;
+        if (FAILED(eng->dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, rw, rh, &layout)) || !layout) return;
+        IDWriteTypography *typo = nullptr;
+        if (SUCCEEDED(eng->dw->CreateTypography(&typo)) && typo) {
+            DWRITE_FONT_FEATURE feat = { DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1 };
+            typo->AddFontFeature(feat);
+            DWRITE_TEXT_RANGE rng = { 0, (UINT32)s.size() };
+            layout->SetTypography(typo, rng);
+            typo->Release();
+        }
+        col(r, g, b, a);
+        rt->DrawTextLayout(D2D1::Point2F(x, y), layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        layout->Release();
+    }
+
+    float measure_fmt(IDWriteTextFormat *f, const std::wstring &s) {
+        if (s.empty() || !f) return 0.0f;
         IDWriteTextLayout *l = nullptr;
         if (FAILED(eng->dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, 4000.0f, 100.0f, &l)) || !l) return 0.0f;
         DWRITE_TEXT_METRICS m = {};
         l->GetMetrics(&m);
         l->Release();
         return m.widthIncludingTrailingWhitespace;
+    }
+
+    float measure(const std::wstring &s, float size, int weight) {
+        return measure_fmt(fmt(size, weight, 0), s);
+    }
+
+    float measure_display(const std::wstring &s, float size, int weight) {
+        return measure_fmt(fmt_display(size, weight, 0), s);
+    }
+
+    bool glyph(wchar_t ch, float cx, float cy, float z, float r, float g, float b, float a, float rot_deg = 0.0f) {
+        if (!rt || a <= 0.002f) return false;
+        auto *f = fmt_fluent(z);
+        if (!f) return false;
+        col(r, g, b, a);
+        if (rot_deg != 0.0f) {
+            D2D1_MATRIX_3X2_F prev;
+            rt->GetTransform(&prev);
+            rt->SetTransform(D2D1::Matrix3x2F::Rotation(rot_deg, D2D1::Point2F(cx, cy)) * prev);
+            rt->DrawText(&ch, 1, f, D2D1::RectF(cx - z, cy - z, cx + z, cy + z), brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            rt->SetTransform(prev);
+        } else {
+            rt->DrawText(&ch, 1, f, D2D1::RectF(cx - z, cy - z, cx + z, cy + z), brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+        return true;
     }
 
     bool draw_icon(const std::wstring &path, float x, float y, float sz, float a = 1.0f) {
@@ -446,13 +512,15 @@ struct Surface {
         draw_art(0, 0, rw, rh, 8.0f, a);
     }
 
-    // ---------- Crisp vector icons ----------
+    // ---------- Native Windows 11 Segoe Fluent Icons (with vector fallback) ----------
     void icon_search(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE721, cx, cy, z * 0.90f, r, g, b, a)) return;
         float rad = z * 0.36f;
         stroke_circle(cx - z * 0.06f, cy - z * 0.06f, rad, 1.8f, r, g, b, a);
         line(cx + rad * 0.62f, cy + rad * 0.62f, cx + z * 0.44f, cy + z * 0.44f, 1.9f, r, g, b, a);
     }
     void icon_shield(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xEA18, cx, cy, z * 1.0f, r, g, b, a)) return;
         float hw = z * 0.40f;
         D2D1_POINT_2F pts[6] = {
             { cx, cy - z * 0.44f }, { cx + hw, cy - z * 0.28f }, { cx + hw * 0.90f, cy + z * 0.08f },
@@ -462,6 +530,7 @@ struct Surface {
         poly(pts, 6, true, false, 1.45f, r, g, b, a);
     }
     void icon_gear(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE713, cx, cy, z * 0.96f, r, g, b, a)) return;
         float rad = z * 0.34f;
         stroke_circle(cx, cy, rad, 1.5f, r, g, b, a);
         fill_circle(cx, cy, z * 0.11f, r, g, b, a);
@@ -472,6 +541,8 @@ struct Surface {
         }
     }
     void icon_speaker(float cx, float cy, float z, float lvl, bool muted, float r, float g, float b, float a) {
+        wchar_t ch = muted ? 0xE74F : (lvl < 0.02f ? 0xE992 : (lvl < 0.34f ? 0xE993 : (lvl < 0.67f ? 0xE994 : 0xE995)));
+        if (glyph(ch, cx, cy, z * 0.98f, r, g, b, a)) return;
         float x = cx - z * 0.46f;
         fill_round(x, cy - z * 0.14f, z * 0.20f, z * 0.28f, 1.0f, r, g, b, a);
         D2D1_POINT_2F cone[4] = {
@@ -479,23 +550,9 @@ struct Surface {
             { x + z * 0.44f, cy + z * 0.38f }, { x + z * 0.16f, cy + z * 0.14f },
         };
         poly(cone, 4, true, true, 1.0f, r, g, b, a);
-        if (muted) {
-            line(cx + z * 0.10f, cy - z * 0.20f, cx + z * 0.42f, cy + z * 0.20f, 1.5f, r, g, b, a);
-            line(cx + z * 0.42f, cy - z * 0.20f, cx + z * 0.10f, cy + z * 0.20f, 1.5f, r, g, b, a);
-        } else {
-            int arcs = lvl < 0.02f ? 0 : (lvl < 0.34f ? 1 : (lvl < 0.67f ? 2 : 3));
-            for (int i = 0; i < arcs; ++i) {
-                float rad = z * (0.24f + 0.19f * i);
-                std::vector<D2D1_POINT_2F> pts;
-                for (int j = 0; j <= 10; ++j) {
-                    float ang = -0.75f + 1.5f * (j / 10.0f);
-                    pts.push_back({ cx + z * 0.02f + cosf(ang) * rad, cy + sinf(ang) * rad });
-                }
-                poly(pts.data(), pts.size(), false, false, 1.4f, r, g, b, a);
-            }
-        }
     }
     void icon_sun(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE706, cx, cy, z * 0.96f, r, g, b, a)) return;
         float rad = z * 0.22f;
         stroke_circle(cx, cy, rad, 1.5f, r, g, b, a);
         for (int i = 0; i < 8; ++i) {
@@ -504,18 +561,44 @@ struct Surface {
                  cx + cosf(ang) * (rad + 4.1f), cy + sinf(ang) * (rad + 4.1f), 1.4f, r, g, b, a);
         }
     }
+    void icon_chevron(float cx, float cy, float z, float rot_deg, float r, float g, float b, float a) {
+        if (glyph(0xE70D, cx, cy, z, r, g, b, a, rot_deg)) return;
+        float cr = z * 0.42f;
+        line(cx - cr, cy - cr * 0.5f, cx, cy + cr * 0.5f, 1.5f, r, g, b, a);
+        line(cx, cy + cr * 0.5f, cx + cr, cy - cr * 0.5f, 1.5f, r, g, b, a);
+    }
+    void icon_close(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE711, cx, cy, z, r, g, b, a)) return;
+        float d = z * 0.4f;
+        line(cx - d, cy - d, cx + d, cy + d, 1.4f, r, g, b, a);
+        line(cx + d, cy - d, cx - d, cy + d, 1.4f, r, g, b, a);
+    }
     void icon_music_note(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE8D6, cx, cy, z * 0.95f, r, g, b, a)) return;
         float nw = z * 0.14f, nh = z * 0.56f;
         float x = cx - z * 0.28f;
         fill_round(x + z * 0.16f, cy - nh * 0.62f, nw, nh, nw * 0.5f, r, g, b, a);
         fill_round(x + z * 0.56f, cy - nh * 0.62f, nw, nh, nw * 0.5f, r, g, b, a);
-        D2D1_POINT_2F bar[4] = {
-            { x + z * 0.16f, cy - nh * 0.62f }, { x + z * 0.56f + nw, cy - nh * 0.62f - z * 0.08f },
-            { x + z * 0.56f + nw, cy - nh * 0.62f + z * 0.12f }, { x + z * 0.16f, cy - nh * 0.62f + z * 0.18f },
-        };
-        poly(bar, 4, true, true, 1.0f, r, g, b, a);
         fill_circle(x + z * 0.08f, cy + nh * 0.34f, z * 0.14f, r, g, b, a);
         fill_circle(x + z * 0.48f, cy + nh * 0.32f, z * 0.14f, r, g, b, a);
+    }
+    void icon_prev(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (!glyph(0xE892, cx, cy, z, r, g, b, a))
+            fill_tri(cx + z * 0.35f, cy - z * 0.35f, cx - z * 0.35f, cy, cx + z * 0.35f, cy + z * 0.35f, r, g, b, a);
+    }
+    void icon_play(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (!glyph(0xE768, cx, cy, z, r, g, b, a))
+            fill_tri(cx - z * 0.3f, cy - z * 0.4f, cx + z * 0.45f, cy, cx - z * 0.3f, cy + z * 0.4f, r, g, b, a);
+    }
+    void icon_pause(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (!glyph(0xE769, cx, cy, z, r, g, b, a)) {
+            fill_round(cx - z * 0.3f, cy - z * 0.4f, z * 0.22f, z * 0.8f, 1.4f, r, g, b, a);
+            fill_round(cx + z * 0.08f, cy - z * 0.4f, z * 0.22f, z * 0.8f, 1.4f, r, g, b, a);
+        }
+    }
+    void icon_next(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (!glyph(0xE893, cx, cy, z, r, g, b, a))
+            fill_tri(cx - z * 0.35f, cy - z * 0.35f, cx + z * 0.35f, cy, cx - z * 0.35f, cy + z * 0.35f, r, g, b, a);
     }
 };
 

@@ -320,9 +320,9 @@ static void render_frame() {
     g_surf.icon_search(30.0f, SPOT_INPUT_H * 0.5f, 20.0f, fg, fg, fg, 0.65f);
     float tx = 56.0f, tw = SPOT_W - tx - 24.0f;
     if (g_query.empty()) {
-        g_surf.text(L"Search apps or calculate…", tx, 0, tw, SPOT_INPUT_H, 19.0f, 400, 0, fg, fg, fg, sa);
+        g_surf.text_display(L"Search apps or calculate…", tx, 0, tw, SPOT_INPUT_H, 19.0f, 400, 0, fg, fg, fg, sa);
     } else {
-        g_surf.text(g_query, tx, 0, tw, SPOT_INPUT_H, 19.0f, 400, 0, fg, fg, fg, 0.98f);
+        g_surf.text_display(g_query, tx, 0, tw, SPOT_INPUT_H, 19.0f, 400, 0, fg, fg, fg, 0.98f);
         float cx = tx + std::min(g_caret_x.value, tw - 2.0f) + 1.5f;
         g_surf.fill_round(cx, 18.0f, 2.0f, SPOT_INPUT_H - 36.0f, 1.0f, g_theme.ar, g_theme.ag, g_theme.ab, 1.0f);
     }
@@ -445,7 +445,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         float dt = (now - g_last_ms) / 1000.0f; g_last_ms = now;
         g_height.target = target_h();
         g_res_fade.target = g_results.empty() ? 0.0f : 1.0f;
-        g_caret_x.target = g_query.empty() ? 0.0f : g_surf.measure(g_query, 19.0f, 400);
+        g_caret_x.target = g_query.empty() ? 0.0f : g_surf.measure_display(g_query, 19.0f, 400);
         if (!g_results.empty()) {
             float tsy = (float)(SPOT_INPUT_H + 8 + g_selected * SPOT_ROW_H);
             if (!g_has_sel) { g_sel_y.snap(tsy); g_has_sel = true; } else g_sel_y.target = tsy;

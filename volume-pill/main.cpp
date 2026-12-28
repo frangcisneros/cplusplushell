@@ -230,12 +230,9 @@ static void render_frame() {
     g_surf.fill_round(tx, 22.0f, tw * mv, 4.0f, 2.0f, g_theme.ar, g_theme.ag, g_theme.ab, 1.0f);
     draw_thumb(tx + tw * mv, 24.0f, 1.0f);
     wchar_t pct[16]; swprintf_s(pct, L"%d", (int)lroundf(g_master * 100.0f));
-    g_surf.text(pct, (float)(VOL_W - 68), 8.0f, 32.0f, 32.0f, 13.5f, 500, 1, fg, fg, fg, 0.96f);
+    g_surf.text_tabular(pct, (float)(VOL_W - 68), 8.0f, 32.0f, 32.0f, 13.5f, 500, 1, fg, fg, fg, 0.96f);
 
-    float dir = 1.0f - 2.0f * g_chev.value;
-    float cx = VOL_W - 20.0f, cy = 24.0f, cr = 4.5f;
-    g_surf.line(cx - cr, cy - cr * 0.5f * dir, cx, cy + cr * 0.5f * dir, 1.5f, fg, fg, fg, 0.88f);
-    g_surf.line(cx, cy + cr * 0.5f * dir, cx + cr, cy - cr * 0.5f * dir, 1.5f, fg, fg, fg, 0.88f);
+    g_surf.icon_chevron(VOL_W - 20.0f, 24.0f, 10.5f, g_chev.value * 180.0f, fg, fg, fg, 0.88f);
 
     // Mixer + brightness (compact spacing, real monitor names!)
     if (ef > 0.02f && h > 54) {
@@ -255,7 +252,7 @@ static void render_frame() {
             g_surf.fill_round(stx, ry + 15.0f, stw * s.level, 4.0f, 2.0f, g_theme.ar, g_theme.ag, g_theme.ab, ef);
             draw_thumb(stx + stw * s.level, ry + 17.0f, ef);
             wchar_t sp[16]; swprintf_s(sp, L"%d", (int)lroundf(s.level * 100.0f));
-            g_surf.text(sp, (float)(VOL_W - 44), ry + 7.0f, 32.0f, 20.0f, 11.5f, 400, 1, fg, fg, fg, 0.85f * ef);
+            g_surf.text_tabular(sp, (float)(VOL_W - 44), ry + 7.0f, 32.0f, 20.0f, 11.5f, 400, 1, fg, fg, fg, 0.85f * ef);
         }
         int base = g_sessions.empty() ? 100 : 88 + (int)g_sessions.size() * VOL_ROW_H;
         if (!g_monitors.empty() && base < h - 8) {
@@ -272,7 +269,7 @@ static void render_frame() {
                 g_surf.fill_round(stx, ry + 15.0f, stw * m.ratio, 4.0f, 2.0f, g_theme.ar, g_theme.ag, g_theme.ab, ef);
                 draw_thumb(stx + stw * m.ratio, ry + 17.0f, ef);
                 wchar_t mp[16]; swprintf_s(mp, L"%d", (int)lroundf(m.ratio * 100.0f));
-                g_surf.text(mp, (float)(VOL_W - 44), ry + 7.0f, 32.0f, 20.0f, 11.5f, 400, 1, fg, fg, fg, 0.85f * ef);
+                g_surf.text_tabular(mp, (float)(VOL_W - 44), ry + 7.0f, 32.0f, 20.0f, 11.5f, 400, 1, fg, fg, fg, 0.85f * ef);
             }
         }
     }

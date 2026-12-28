@@ -457,19 +457,18 @@ static void render_popup() {
     g_surf.text(title, 108.0f, 14.0f, MED_W - 140.0f, 22.0f, 14.5f, 600, 0, fg, fg, fg, 0.98f);
     g_surf.text(artist, 108.0f, 35.0f, MED_W - 140.0f, 18.0f, 12.5f, 400, 0, fg, fg, fg, g_theme.sec_a());
 
-    // Close X
-    g_surf.line(MED_W - 22.0f, 14.0f, MED_W - 14.0f, 22.0f, 1.5f, fg, fg, fg, 0.55f);
-    g_surf.line(MED_W - 14.0f, 14.0f, MED_W - 22.0f, 22.0f, 1.5f, fg, fg, fg, 0.55f);
+    // Close X (native Segoe Fluent Icon)
+    g_surf.icon_close(MED_W - 18.0f, 18.0f, 10.5f, fg, fg, fg, 0.65f);
 
-    // Seekbar (album-art accent color!)
+    // Seekbar (album-art accent color, tabular timestamps!)
     float sx = 108.0f, sw = MED_W - 122.0f, sy = 60.0f;
     float ratio = g_drag_seek ? g_drag_ratio : (snap.dur_ms > 0 ? std::clamp((float)snap.pos_ms / (float)snap.dur_ms, 0.0f, 1.0f) : 0.0f);
     g_surf.fill_round(sx, sy - 2.0f, sw, 4.0f, 2.0f, fg, fg, fg, ui::ds::TRACK_A);
     g_surf.fill_round(sx, sy - 2.0f, sw * ratio, 4.0f, 2.0f, ac_r, ac_g, ac_b, 1.0f);
     if (snap.can_seek) {
         g_surf.fill_circle(sx + sw * ratio, sy, g_drag_seek ? 6.0f : 4.5f, ac_r, ac_g, ac_b, 1.0f);
-        g_surf.text(fmt_time(snap.pos_ms), sx, sy + 5.0f, 50.0f, 14.0f, 10.5f, 400, 0, fg, fg, fg, 0.52f);
-        g_surf.text(fmt_time(snap.dur_ms), sx + sw - 50.0f, sy + 5.0f, 50.0f, 14.0f, 10.5f, 400, 2, fg, fg, fg, 0.52f);
+        g_surf.text_tabular(fmt_time(snap.pos_ms), sx, sy + 5.0f, 50.0f, 14.0f, 10.5f, 400, 0, fg, fg, fg, 0.56f);
+        g_surf.text_tabular(fmt_time(snap.dur_ms), sx + sw - 50.0f, sy + 5.0f, 50.0f, 14.0f, 10.5f, 400, 2, fg, fg, fg, 0.56f);
     }
 
     // Gliding control hover pill (optically centered under seekbar x=108..334 -> center 221)
@@ -477,18 +476,10 @@ static void render_popup() {
         g_surf.fill_round(g_hover_x.value - 18.0f, 72.0f, 36.0f, 28.0f, ui::ds::R_ITEM, fg, fg, fg, (g_theme.dark ? 0.13f : 0.08f) * ha);
     }
     float cy = 86.0f;
-    g_surf.fill_tri(181.0f, cy - 6.5f, 169.0f, cy, 181.0f, cy + 6.5f, fg, fg, fg, 0.94f);
-    g_surf.fill_round(166.0f, cy - 6.5f, 2.4f, 13.0f, 1.0f, fg, fg, fg, 0.94f);
-
-    if (snap.playing) {
-        g_surf.fill_round(221.0f - 5.5f * pp, cy - 7.5f * pp, 4.0f * pp, 15.0f * pp, 1.4f, fg, fg, fg, 0.98f);
-        g_surf.fill_round(221.0f + 1.5f * pp, cy - 7.5f * pp, 4.0f * pp, 15.0f * pp, 1.4f, fg, fg, fg, 0.98f);
-    } else {
-        g_surf.fill_tri(221.0f - 5.0f * pp, cy - 7.5f * pp, 221.0f + 8.0f * pp, cy, 221.0f - 5.0f * pp, cy + 7.5f * pp, fg, fg, fg, 0.98f);
-    }
-
-    g_surf.fill_tri(261.0f, cy - 6.5f, 273.0f, cy, 261.0f, cy + 6.5f, fg, fg, fg, 0.94f);
-    g_surf.fill_round(274.0f, cy - 6.5f, 2.4f, 13.0f, 1.0f, fg, fg, fg, 0.94f);
+    g_surf.icon_prev(175.0f, cy, 13.0f, fg, fg, fg, 0.94f);
+    if (snap.playing) g_surf.icon_pause(221.0f, cy, 14.5f * pp, fg, fg, fg, 0.98f);
+    else g_surf.icon_play(221.0f, cy, 14.5f * pp, fg, fg, fg, 0.98f);
+    g_surf.icon_next(267.0f, cy, 13.0f, fg, fg, fg, 0.94f);
 
     g_surf.stroke_round(0.5f, 0.5f, MED_W - 1.0f, MED_H - 1.0f, ui::ds::R_CARD, ui::ds::BORDER_W, fg, fg, fg, g_theme.dark ? ui::ds::RIM_DARK : ui::ds::RIM_LIGHT);
     g_surf.end();
