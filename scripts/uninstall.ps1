@@ -1,9 +1,16 @@
-param([switch]$RemoveSettings)
-Get-Process -Name FluentFlyoutNative -ErrorAction SilentlyContinue | Stop-Process -Force
-Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "FluentFlyoutNative" -ErrorAction SilentlyContinue
-$destDir = Join-Path $env:LOCALAPPDATA "Programs\FluentFlyoutNative"
-Remove-Item -Recurse -Force $destDir -ErrorAction SilentlyContinue
-if ($RemoveSettings) {
-    Remove-Item -Recurse -Force (Join-Path $env:APPDATA "FluentFlyout") -ErrorAction SilentlyContinue
+$ErrorActionPreference = "Stop"
+$installDir = Join-Path $env:LOCALAPPDATA "Programs\PlasmaAudioPill"
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+
+Stop-Process -Name spotlight,volume-pill,media-pill -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+
+foreach ($name in @("PlasmaSpotlight", "PlasmaVolumePill", "PlasmaMediaPill")) {
+  Remove-ItemProperty -Path $runKey -Name $name -ErrorAction SilentlyContinue
 }
-Write-Host "FluentFlyoutNative desinstalado."
+
+if (Test-Path $installDir) {
+  Remove-Item -LiteralPath $installDir -Recurse -Force
+  Write-Host "Removed $installDir"
+}
+Write-Host "Uninstalled all 3 modules (settings in %APPDATA%\FluentFlyout were preserved)."

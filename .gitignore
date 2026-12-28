@@ -1,4 +1,6 @@
-/target/
-/build.log
-/test.log
+*.obj
+*.pdb
+*.ilk
+*.log
 *.tmp
+dist/_build.bat
