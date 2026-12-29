@@ -7,6 +7,7 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <physicalmonitorenumerationapi.h>
 #include <highlevelmonitorconfigurationapi.h>
+#include <atomic>
 
 namespace {
 
@@ -659,6 +660,7 @@ static bool g_style_dark = true;
 static std::string g_style_mat, g_style_corners;
 static float g_style_op = -1.0f;
 static bool g_vol_clickthrough = false;
+static std::atomic<bool> g_d3d_fs{false};
 
 static void sync_vol_window_style(bool force = false) {
     const auto &sc = cfg::get();
@@ -855,8 +857,11 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
         // Accept both physical and driver-injected volume keys (FN keys / wireless headsets / Bluetooth).
         if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
             if (kb->vkCode == VK_VOLUME_UP || kb->vkCode == VK_VOLUME_DOWN || kb->vkCode == VK_VOLUME_MUTE) {
+                // In true D3D Exclusive Fullscreen (QUNS=3), unsigned Win32 HWNDs cannot render above the game
+                // without kicking it out of fullscreen; let Windows' native ZBID_SYSTEM_TOOLS OSD show cleanly!
+                if (g_d3d_fs.load()) return CallNextHookEx(nullptr, code, wp, lp);
                 PostMessageW(g_hwnd, WM_USER + 40, kb->vkCode, 0);
-                // Swallow volume keys so Windows' overlapping native OSD never appears!
+                // Swallow volume keys so Windows' overlapping native OSD never appears on desktop / borderless!
                 return 1;
             }
             if (kb->vkCode == 'V' && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000)) {
@@ -909,7 +914,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_USER + 42: read_master(); open_vol(true); return 0;
-    case WM_USER + 43: read_master(); open_vol(false); return 0;
+    case WM_USER + 43: read_master(); if (!g_d3d_fs.load()) open_vol(false); return 0;
     case WM_USER + 44: {
         AudioDevItem dev;
         if (!get_default_device_info(dev)) return 0;
@@ -942,6 +947,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER: {
+        if (wp == 4) {
+            g_d3d_fs.store(ui::is_exclusive_d3d_fullscreen());
+            return 0;
+        }
         if (wp == 3) {
             KillTimer(hwnd, 3);
             const auto &sc = cfg::get();
@@ -1179,6 +1188,8 @@ int run_volume_module(HINSTANCE hi) {
     SetLayeredWindowAttributes(g_osd_hwnd, 0, 0, LWA_ALPHA);
 
     if (g_enum) g_enum->RegisterEndpointNotificationCallback(&g_dev_cb);
+    g_d3d_fs.store(ui::is_exclusive_d3d_fullscreen());
+    SetTimer(g_hwnd, 4, 350, nullptr);
     g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, hook_proc, hi, 0);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
