@@ -43,8 +43,9 @@ class CphTap : public IObjectWithSite, public IVisualTreeServiceCallback2 {
         IInspectable *insp = nullptr;
         if (FAILED(m_diag->GetIInspectableFromHandle(handle, &insp)) || !insp) return;
         try {
-            winrt::Windows::Foundation::IInspectable obj;
-            winrt::copy_from_abi(obj, insp);
+            // attach_abi takes ownership of insp (single Release when obj exits scope — NO double-Release!)
+            winrt::Windows::Foundation::IInspectable obj{ nullptr };
+            winrt::attach_abi(obj, insp);
             auto fe = obj.try_as<winrt::Windows::UI::Xaml::FrameworkElement>();
             if (fe) {
                 if (is_start_cand) {
@@ -63,7 +64,6 @@ class CphTap : public IObjectWithSite, public IVisualTreeServiceCallback2 {
                 }
             }
         } catch (...) {}
-        insp->Release();
     }
 
 public:
@@ -111,7 +111,16 @@ public:
 
         if (SUCCEEDED(m_site->QueryInterface(__uuidof(IXamlDiagnostics), (void **)&m_diag)) && m_diag) {
             if (SUCCEEDED(m_site->QueryInterface(__uuidof(IVisualTreeService3), (void **)&m_vts)) && m_vts) {
-                m_vts->AdviseVisualTreeChange(this);
+                // AdviseVisualTreeChange from a worker thread avoids hanging Advising::RunOnUIThread.
+                AddRef();
+                HANDLE th = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+                    auto *self = reinterpret_cast<CphTap *>(p);
+                    if (self->m_vts) self->m_vts->AdviseVisualTreeChange(self);
+                    self->Release();
+                    return 0;
+                }, this, 0, nullptr);
+                if (th) CloseHandle(th);
+                else Release();
             }
         }
         return S_OK;

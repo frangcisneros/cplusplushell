@@ -50,12 +50,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmd, int) {
     if (!ixde) return 5;
 
     HRESULT hr = E_FAIL;
+    int tried = 0;
     for (int i = 0; i < 64; ++i) {
         WCHAR conn[64]{};
         wsprintfW(conn, L"VisualDiagConnection%d", i + 1);
+        tried = i + 1;
         hr = ixde(conn, pid, L"", dll.c_str(), CLSID_CphTaskbarTap, nullptr);
         if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) break;
     }
     if (revert) DeleteFileW(flag.c_str());
+    std::wstring logp = cfg::dir_path() + L"\\tweak.log";
+    if (HANDLE lh = CreateFileW(logp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr); lh != INVALID_HANDLE_VALUE) {
+        char buf[256];
+        int n = sprintf_s(buf, "revert=%d pid=%lu tried=%d hr=0x%08lX\n", revert ? 1 : 0, pid, tried, (unsigned long)hr);
+        DWORD wr = 0; WriteFile(lh, buf, (DWORD)n, &wr, nullptr); CloseHandle(lh);
+    }
     return SUCCEEDED(hr) ? 0 : (int)hr;
 }

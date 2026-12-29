@@ -137,8 +137,12 @@ static std::wstring lower_w(std::wstring s) {
 }
 static std::wstring plain_title(const std::wstring &title) {
     std::wstring t = trim_w(title);
-    // Strip trailing "(feat. ...)", "[Official Video]", "(Remastered ...)", "- 2011 Remaster"
-    static const wchar_t *kNoise[] = { L"feat.", L"ft.", L"official", L"video", L"audio", L"lyric", L"remaster", L"hd", L"4k", L"clipe" };
+    // Strip trailing "(feat. ...)", "[Official Video]", "(Remastered ...)", "- Live from ...", "- 2011 Remaster"
+    static const wchar_t *kNoise[] = {
+        L"feat.", L"ft.", L"official", L"video", L"audio", L"lyric", L"remaster", L"hd", L"4k", L"clipe",
+        L"live", L"en vivo", L"acoustic", L"ac\u00fastico", L"acustico", L"unplugged", L"session", L"radio edit",
+        L"single version", L"album version", L"deluxe", L"bonus", L"demo", L"mono", L"stereo"
+    };
     for (;;) {
         bool stripped = false;
         if (!t.empty() && (t.back() == L')' || t.back() == L']')) {
@@ -155,10 +159,9 @@ static std::wstring plain_title(const std::wstring &title) {
             auto dash = t.rfind(L" - ");
             if (dash != std::wstring::npos && dash > 0) {
                 std::wstring tail = lower_w(t.substr(dash + 3));
-                if (tail.find(L"remaster") != std::wstring::npos || tail.find(L"official") != std::wstring::npos ||
-                    tail.find(L"audio") != std::wstring::npos || tail.find(L"video") != std::wstring::npos) {
-                    t = trim_w(t.substr(0, dash)); stripped = true;
-                }
+                bool is_noise = false;
+                for (auto *k : kNoise) if (tail.find(k) != std::wstring::npos) { is_noise = true; break; }
+                if (is_noise) { t = trim_w(t.substr(0, dash)); stripped = true; }
             }
         }
         if (!stripped) break;
@@ -268,21 +271,12 @@ static std::string http_get_utf8(const std::wstring &path_and_query) {
     WinHttpCloseHandle(hSess);
     return body;
 }
-static std::vector<LyricLine> fetch_lyrics_lrclib(const std::wstring &title, const std::wstring &artist, double dur_s) {
-    std::wstring a = trim_w(artist);
-    for (const wchar_t *suf : { L" - Topic", L"VEVO" }) {
-        size_t sl = wcslen(suf);
-        if (a.size() > sl && a.compare(a.size() - sl, sl, suf) == 0) a = trim_w(a.substr(0, a.size() - sl));
-    }
-    std::wstring t = title;
-    if (t.empty() || a.empty() || (dur_s > 0.0 && (dur_s < 40.0 || dur_s > 1200.0))) return {};
-    std::string q = "/api/search?track_name=" + url_encode(utf8_from_w(plain_title(t))) +
-                    "&artist_name=" + url_encode(utf8_from_w(a));
+static std::vector<LyricLine> query_lrclib_once(const std::wstring &track, const std::wstring &artist, double dur_s) {
+    std::string q = "/api/search?track_name=" + url_encode(utf8_from_w(track)) +
+                    "&artist_name=" + url_encode(utf8_from_w(artist));
     std::string json = http_get_utf8(w_from_utf8(q));
     if (json.empty()) return {};
 
-    // Scan array objects for "duration" and "syncedLyrics", preferring closest duration within 5s,
-    // with fallback to the first valid syncedLyrics result when player duration differs.
     std::vector<LyricLine> best, fallback;
     double best_off = 999.0;
     size_t pos = 0;
@@ -306,7 +300,7 @@ static std::vector<LyricLine> fetch_lyrics_lrclib(const std::wstring &title, con
         if (parsed.size() > 1) {
             if (fallback.empty()) fallback = parsed;
             double off = dur_s > 0.0 ? fabs(d_s - dur_s) : 0.0;
-            if ((dur_s <= 0.0 || off <= 5.0) && off < best_off) {
+            if ((dur_s <= 0.0 || off <= 15.0) && off < best_off) {
                 best = std::move(parsed);
                 best_off = off;
             }
@@ -314,6 +308,25 @@ static std::vector<LyricLine> fetch_lyrics_lrclib(const std::wstring &title, con
         pos = obj_end + 1;
     }
     return best.empty() ? fallback : best;
+}
+
+static std::vector<LyricLine> fetch_lyrics_lrclib(const std::wstring &title, const std::wstring &artist, double dur_s) {
+    std::wstring a = trim_w(artist);
+    for (const wchar_t *suf : { L" - Topic", L"VEVO" }) {
+        size_t sl = wcslen(suf);
+        if (a.size() > sl && a.compare(a.size() - sl, sl, suf) == 0) a = trim_w(a.substr(0, a.size() - sl));
+    }
+    if (title.empty() || a.empty() || (dur_s > 0.0 && (dur_s < 40.0 || dur_s > 1200.0))) return {};
+    std::wstring pt = plain_title(title);
+    auto lines = query_lrclib_once(pt, a, dur_s);
+    if (!lines.empty()) return lines;
+    // Fallback: strip any remaining " - ..." suffix (e.g. live venues, editions, remixes)
+    auto dash = pt.find(L" - ");
+    if (dash != std::wstring::npos && dash > 0) {
+        std::wstring shorter = trim_w(pt.substr(0, dash));
+        if (!shorter.empty() && shorter != pt) lines = query_lrclib_once(shorter, a, dur_s);
+    }
+    return lines;
 }
 static void lyrics_worker() {
     uint64_t done_key = 0;
