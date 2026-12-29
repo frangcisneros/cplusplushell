@@ -37,9 +37,16 @@ if (Test-Path $legacyStartup) {
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 foreach ($file in @("cplusplushell.exe", "taskbar-tweaks.exe", "taskbar-tap.dll")) {
   $src = Join-Path $dist $file
+  $dst = Join-Path $installDir $file
   if (Test-Path $src) {
-    Copy-Item -LiteralPath $src -Destination (Join-Path $installDir $file) -Force
-    Write-Host "Installed $file -> $installDir\$file"
+    try {
+      Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+      Write-Host "Installed $file -> $dst"
+    } catch {
+      if ($file -eq "taskbar-tap.dll") {
+        Write-Host "Skipped $file (currently loaded in explorer.exe)" -ForegroundColor Yellow
+      } else { throw }
+    }
   }
 }
 

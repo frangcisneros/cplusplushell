@@ -654,45 +654,90 @@ static void render_frame() {
     g_surf.end();
 }
 
+static bool g_style_init = false;
+static bool g_style_dark = true;
+static std::string g_style_mat, g_style_corners;
+static float g_style_op = -1.0f;
+static bool g_vol_clickthrough = false;
+
+static void sync_vol_window_style(bool force = false) {
+    const auto &sc = cfg::get();
+    if (!force && g_style_init && g_style_dark == g_theme.dark &&
+        g_style_mat == sc.material && g_style_corners == sc.corners &&
+        fabsf(g_style_op - sc.opacity) < 0.005f) {
+        return;
+    }
+    ui::apply_window_style(g_hwnd, g_theme.dark, VOL_W, g_last_win_h > 0 ? g_last_win_h : VOL_COLLAPSED_H);
+    ui::apply_window_style(g_osd_hwnd, g_theme.dark, g_osd_w, OSD_H);
+    g_style_init = true;
+    g_style_dark = g_theme.dark;
+    g_style_mat = sc.material;
+    g_style_corners = sc.corners;
+    g_style_op = sc.opacity;
+}
+
+static void set_vol_clickthrough(bool on) {
+    if (on == g_vol_clickthrough || !g_hwnd) return;
+    LONG_PTR ex = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
+    if (on) ex |= WS_EX_TRANSPARENT;
+    else    ex &= ~WS_EX_TRANSPARENT;
+    SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, ex);
+    g_vol_clickthrough = on;
+}
+
 static void open_vol(bool expand_too) {
     g_theme.refresh();
     const auto &sc = cfg::get();
     g_open_tr.open_dur = sc.motion_open_dur();
     g_open_tr.close_dur = sc.motion_close_dur();
-    RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+
+    HWND fg_win = GetForegroundWindow();
+    bool fs = ui::is_fullscreen_on(nullptr);
+    RECT wa{};
+    if (fs && fg_win) {
+        MONITORINFO mi{ sizeof(mi) };
+        if (GetMonitorInfoW(MonitorFromWindow(fg_win, MONITOR_DEFAULTTONEAREST), &mi)) wa = mi.rcMonitor;
+        else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    }
     g_base_x = wa.left + (wa.right - wa.left - VOL_W) / 2;
-    g_bottom_y = wa.bottom - 16;
+    g_bottom_y = wa.bottom - (fs ? 28 : 16);
     g_frame_ms = ui::refresh_interval_ms();
     double now = ui::now_sec();
-    if (!g_visible) {
-        ui::apply_window_style(g_hwnd, g_theme.dark, VOL_W, VOL_COLLAPSED_H);
-        refresh_devices();
-        g_surf.open(&g_eng, g_hwnd, VOL_W, VOL_COLLAPSED_H);
-        g_open_tr.snap(0.0f);
-        g_open_tr.open(now);
-        g_height.snap((float)VOL_COLLAPSED_H);
-        g_chev.snap(0.0f); g_expand_fade.snap(0.0f);
-        g_master_vis.snap(g_master);
-        g_mute_mix.snap(g_muted ? 1.0f : 0.0f);
-        g_thumb_r.snap(4.5f);
-        g_expanded = false;
-        g_hover_dev = -1;
-        g_visible = true; g_closing = false;
-        g_last_alpha = 0; g_last_win_y = g_bottom_y - VOL_COLLAPSED_H + 14; g_last_win_h = VOL_COLLAPSED_H;
-        SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
-        SetWindowPos(g_hwnd, HWND_TOPMOST, g_base_x, g_last_win_y, VOL_W, VOL_COLLAPSED_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    } else if (g_closing) {
-        g_closing = false;
-        g_open_tr.open(now);
-        SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    } else {
-        SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
+
     if (expand_too) {
         g_expanded = !g_expanded;
         if (g_expanded) { refresh_sessions(); refresh_monitors(); refresh_devices(); }
         g_chev.target = g_expanded ? 1.0f : 0.0f;
         g_expand_fade.target = g_expanded ? 1.0f : 0.0f;
+    }
+    // Click-through overlay while in fullscreen (collapsed) so games never lose mouse/focus!
+    set_vol_clickthrough(fs && !g_expanded);
+
+    if (!g_visible) {
+        sync_vol_window_style(false);
+        if (g_devices.empty()) refresh_devices();
+        g_surf.open(&g_eng, g_hwnd, VOL_W, VOL_COLLAPSED_H);
+        g_open_tr.snap(0.0f);
+        g_open_tr.open(now);
+        g_height.snap((float)VOL_COLLAPSED_H);
+        if (!expand_too) {
+            g_chev.snap(0.0f); g_expand_fade.snap(0.0f);
+            g_expanded = false;
+        }
+        g_master_vis.snap(g_master);
+        g_mute_mix.snap(g_muted ? 1.0f : 0.0f);
+        g_thumb_r.snap(4.5f);
+        g_hover_dev = -1;
+        g_visible = true; g_closing = false;
+        g_last_alpha = 0; g_last_win_y = g_bottom_y - VOL_COLLAPSED_H + 14; g_last_win_h = VOL_COLLAPSED_H;
+        SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
+        SetWindowPos(g_hwnd, HWND_TOPMOST, g_base_x, g_last_win_y, VOL_W, VOL_COLLAPSED_H,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    } else if (g_closing) {
+        g_closing = false;
+        g_open_tr.open(now);
     }
     g_last_input_ms = GetTickCount64();
     g_last_t = now;
@@ -758,9 +803,18 @@ static void show_osd(OsdKind kind, const std::wstring &text, int dev_kind, bool 
     float tw = g_osd_surf.measure(text, 13.5f, 500);
     g_osd_w = std::clamp((int)ceilf(tw + 74.0f), OSD_MIN_W, OSD_MAX_W);
 
-    RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    RECT wa{};
+    HWND fg_win = GetForegroundWindow();
+    bool fs = ui::is_fullscreen_on(nullptr);
+    if (fs && fg_win) {
+        MONITORINFO mi{ sizeof(mi) };
+        if (GetMonitorInfoW(MonitorFromWindow(fg_win, MONITOR_DEFAULTTONEAREST), &mi)) wa = mi.rcMonitor;
+        else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    }
     g_osd_base_x = wa.left + (wa.right - wa.left - g_osd_w) / 2;
-    g_osd_base_y = wa.bottom - OSD_H - 16;
+    g_osd_base_y = wa.bottom - OSD_H - (fs ? 28 : 16);
     if (g_visible) {
         int vol_h = std::max(VOL_COLLAPSED_H, (int)lroundf(g_height.value));
         g_osd_base_y -= (vol_h + 10);
@@ -770,7 +824,7 @@ static void show_osd(OsdKind kind, const std::wstring &text, int dev_kind, bool 
     g_frame_ms = ui::refresh_interval_ms();
     float bar_target = (kind == OsdKind::Device || lock_on) ? 1.0f : 0.0f;
     if (!g_osd_visible) {
-        ui::apply_window_style(g_osd_hwnd, g_theme.dark, g_osd_w, OSD_H);
+        sync_vol_window_style(false);
         g_osd_surf.open(&g_eng, g_osd_hwnd, g_osd_w, OSD_H);
         g_osd_tr.snap(0.0f);
         g_osd_tr.open(now);
@@ -779,12 +833,14 @@ static void show_osd(OsdKind kind, const std::wstring &text, int dev_kind, bool 
         g_osd_visible = true; g_osd_closing = false;
         g_osd_last_alpha = 0; g_osd_last_y = g_osd_base_y + 14;
         SetLayeredWindowAttributes(g_osd_hwnd, 0, 0, LWA_ALPHA);
-        SetWindowPos(g_osd_hwnd, HWND_TOPMOST, g_osd_base_x, g_osd_last_y, g_osd_w, OSD_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(g_osd_hwnd, HWND_TOPMOST, g_osd_base_x, g_osd_last_y, g_osd_w, OSD_H,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
     } else {
         g_osd_closing = false;
         g_osd_tr.open(now);
         g_osd_bar.target = bar_target;
-        SetWindowPos(g_osd_hwnd, HWND_TOPMOST, g_osd_base_x, g_osd_base_y, g_osd_w, OSD_H, SWP_NOACTIVATE);
+        SetWindowPos(g_osd_hwnd, nullptr, g_osd_base_x, g_osd_base_y, g_osd_w, OSD_H,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         g_osd_last_y = g_osd_base_y;
     }
     g_osd_show_ms = GetTickCount64();
@@ -818,20 +874,21 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (hwnd == g_osd_hwnd) {
         if (msg == WM_ERASEBKGND) return 1;
-        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATEANDEAT;
+        if (msg == WM_NCACTIVATE) return TRUE;
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     if (msg == cfg::changed_msg()) {
         g_theme.refresh();
-        ui::apply_window_style(g_hwnd, g_theme.dark, VOL_W, g_last_win_h > 0 ? g_last_win_h : VOL_COLLAPSED_H);
-        ui::apply_window_style(g_osd_hwnd, g_theme.dark, g_osd_w, OSD_H);
+        sync_vol_window_style(true);
         if (g_visible) render_frame();
         if (g_osd_visible) render_osd();
         return 0;
     }
     switch (msg) {
     case WM_ERASEBKGND: return 1;
-    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_MOUSEACTIVATE: return g_vol_clickthrough ? MA_NOACTIVATEANDEAT : MA_NOACTIVATE;
+    case WM_NCACTIVATE: return TRUE;
     case WM_USER + 40: {
         read_master();
         const auto &sc = cfg::get();
@@ -1113,7 +1170,7 @@ int run_volume_module(HINSTANCE hi) {
     ui::apply_acrylic(g_hwnd, g_theme.dark, 0);
     SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
 
-    g_osd_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+    g_osd_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
         L"CppVolumePillWnd", L"OSD", WS_POPUP, -32000, -32000, OSD_MIN_W, OSD_H, nullptr, nullptr, hi, nullptr);
     ui::dark_frame(g_osd_hwnd, g_theme.dark);
     ui::round_corners(g_osd_hwnd, true);
