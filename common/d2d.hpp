@@ -18,8 +18,13 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#include "settings.hpp"
 
 namespace ui {
+
+inline float card_radius() { return cfg::get().card_radius(); }
+inline float item_radius() { return cfg::get().item_radius(); }
+inline float thumb_radius() { return cfg::get().thumb_radius(); }
 
 // ---------- Unified Design System Tokens (4px spatial grid, concentric radii) ----------
 namespace ds {
@@ -287,6 +292,7 @@ struct Theme {
     float ar = 0.0f, ag = 0.47f, ab = 0.83f;
 
     void refresh() {
+        const auto &sc = cfg::get();
         DWORD val = 0, sz = 4;
         if (RegGetValueW(HKEY_CURRENT_USER,
                 L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
@@ -301,6 +307,9 @@ struct Theme {
         } else {
             taskbar_dark = dark;
         }
+        if (sc.theme_mode == "dark") { dark = true; }
+        else if (sc.theme_mode == "light") { dark = false; }
+
         val = 0; sz = 4;
         if (RegGetValueW(HKEY_CURRENT_USER,
                 L"Software\\Microsoft\\Windows\\DWM",
@@ -309,17 +318,25 @@ struct Theme {
             ag = ((val >> 8) & 0xFF) / 255.0f;
             ab = ((val >> 16) & 0xFF) / 255.0f;
         }
-        // Override with last extracted album-art accent color (shared across all 4 modules!)
-        float sr = 0, sg = 0, sb = 0;
-        if (load_shared_accent(sr, sg, sb)) {
-            float lum = 0.299f * sr + 0.587f * sg + 0.114f * sb;
-            if (!dark && lum > 0.68f) { sr *= 0.62f; sg *= 0.62f; sb *= 0.62f; }
+        auto adjust_lum = [&](float &r, float &g, float &b) {
+            float lum = 0.299f * r + 0.587f * g + 0.114f * b;
+            if (!dark && lum > 0.68f) { r *= 0.62f; g *= 0.62f; b *= 0.62f; }
             else if (dark && lum < 0.30f) {
-                sr = std::min(1.0f, sr * 1.45f + 0.14f);
-                sg = std::min(1.0f, sg * 1.45f + 0.14f);
-                sb = std::min(1.0f, sb * 1.45f + 0.14f);
+                r = std::min(1.0f, r * 1.45f + 0.14f);
+                g = std::min(1.0f, g * 1.45f + 0.14f);
+                b = std::min(1.0f, b * 1.45f + 0.14f);
             }
-            ar = sr; ag = sg; ab = sb;
+        };
+        if (sc.accent_mode == "custom") {
+            float cr = 0, cg = 0, cb = 0;
+            if (sc.parse_accent_hex(cr, cg, cb)) { adjust_lum(cr, cg, cb); ar = cr; ag = cg; ab = cb; }
+        } else if (sc.accent_mode == "album-shared") {
+            // Override with last extracted album-art accent color (shared across all modules!)
+            float sr = 0, sg = 0, sb = 0;
+            if (load_shared_accent(sr, sg, sb)) {
+                adjust_lum(sr, sg, sb);
+                ar = sr; ag = sg; ab = sb;
+            }
         }
     }
 
@@ -348,6 +365,25 @@ inline void round_corners(HWND h, bool on) { int v = on ? 2 : 1; DwmSetWindowAtt
 inline void border_none(HWND h) { int v = (int)0xFFFFFFFEu; DwmSetWindowAttribute(h, 34, &v, 4); }
 inline void disable_dwm_transitions(HWND h) { int v = 1; DwmSetWindowAttribute(h, 3, &v, 4); }
 inline void extend_glass(HWND h) { MARGINS m = { -1, -1, -1, -1 }; DwmExtendFrameIntoClientArea(h, &m); }
+inline void apply_window_shape(HWND h, int w, int ht) {
+    const auto &sc = cfg::get();
+    if (sc.corners == "win11-8") {
+        round_corners(h, true);
+        SetWindowRgn(h, nullptr, TRUE);
+    } else {
+        round_corners(h, false);
+        int diam = (int)lroundf(sc.card_radius() * 2.0f);
+        HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, ht + 1, diam, diam);
+        SetWindowRgn(h, rgn, TRUE);
+    }
+}
+inline void apply_window_style(HWND h, bool dark, int w, int ht) {
+    const auto &sc = cfg::get();
+    dark_frame(h, dark);
+    apply_acrylic(h, dark, sc.acrylic_alpha());
+    if (w > 0 && ht > 0) apply_window_shape(h, w, ht);
+    else round_corners(h, sc.corners == "win11-8");
+}
 
 // ---------- Fullscreen game/app detection (both exclusive D3D & borderless) ----------
 inline bool is_exclusive_d3d_fullscreen() {
@@ -513,11 +549,17 @@ struct Surface {
         }
         sc->Release();
     }
-    // Obsidian / Paper Flat panel (crisp opaque surface matching user selection + Win11 8px corners).
+    // Configurable panel material (default: obsidian-flat matching user selection + Win11 8px corners).
     void glass_panel(float x, float y, float rw, float rh, float rad, bool dark) {
         if (!rt || rw <= 0 || rh <= 0) return;
-        if (dark) fill_round(x, y, rw, rh, rad, 0x14/255.f, 0x15/255.f, 0x19/255.f, 1.0f);
-        else      fill_round(x, y, rw, rh, rad, 1.0f, 1.0f, 1.0f, 1.0f);
+        const auto &sc = cfg::get();
+        float a = sc.panel_alpha(dark);
+        if (dark) fill_round(x, y, rw, rh, rad, 0x14/255.f, 0x15/255.f, 0x19/255.f, a);
+        else      fill_round(x, y, rw, rh, rad, 1.0f, 1.0f, 1.0f, a);
+        if (sc.material != "obsidian-flat") {
+            float fg = dark ? 1.0f : 0.0f;
+            fill_round_grad_v(x, y, rw, rh, rad, fg, fg, fg, dark ? 0.06f : 0.14f, fg, fg, fg, 0.0f);
+        }
     }
     void glass_rim(float x, float y, float rw, float rh, float rad, bool dark) {
         if (!rt || rw <= 0 || rh <= 0) return;

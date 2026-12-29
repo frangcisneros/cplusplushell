@@ -1,4 +1,5 @@
 #include "../common/d2d.hpp"
+#include "../common/modules.hpp"
 #include <winhttp.h>
 #include <thread>
 #include <mutex>
@@ -7,6 +8,8 @@
 #include <sstream>
 #include <ctime>
 #include <cwctype>
+
+namespace {
 
 // ---------- Dynamic winsqlite3.dll loader (zero bundled SQLite) ----------
 struct sqlite3;
@@ -633,13 +636,14 @@ static void apply_rows(bool ok, const std::vector<FetchRow> &rows, const std::ws
                 if (g_had_used[r.ci]) {
                     float was = g_prev_used[r.ci];
                     bool is_sel = (g_slots[0] == kCatalog[r.ci].id || g_slots[1] == kCatalog[r.ci].id);
-                    if (is_sel) {
-                        if (was < 90.0f && used >= 90.0f) {
+                    if (is_sel && cfg::get().cuotas_alerts) {
+                        float ap = (float)std::clamp(cfg::get().cuotas_alert_pct, 50, 99);
+                        if (was < ap && used >= ap) {
                             g_alert_queue.push_back({
                                 std::wstring(src_name(kCatalog[r.ci].src)) + L" \u00b7 casi agotado",
                                 std::wstring(kCatalog[r.ci].name) + L": " + std::to_wstring(r.pct) + L"% restante"
                             });
-                        } else if (was >= 90.0f && used < was * 0.5f) {
+                        } else if (was >= ap && used < was * 0.5f) {
                             g_alert_queue.push_back({
                                 std::wstring(src_name(kCatalog[r.ci].src)) + L" \u00b7 renovado",
                                 std::wstring(kCatalog[r.ci].name) + L": " + std::to_wstring(r.pct) + L"% disponible"
@@ -675,7 +679,7 @@ static void oc_worker() {
     while (!g_stop.load()) {
         uint64_t gen = g_refresh_gen.load();
         ULONGLONG now = GetTickCount64();
-        if (gen != seen || last == 0 || now - last >= 60000) {
+        if (gen != seen || last == 0 || now - last >= (ULONGLONG)std::clamp(cfg::get().cuotas_refresh_sec, 30, 600) * 1000ULL) {
             seen = gen; last = now;
             std::vector<FetchRow> rows; std::wstring err;
             bool ok = fetch_opencode(rows, err);
@@ -776,6 +780,46 @@ static HICON make_ring_icon(Src src, int pct) {
     return hi;
 }
 
+static HICON make_percent_icon(Src src, int pct) {
+    int size = std::max(16, GetSystemMetrics(SM_CXSMICON));
+    HDC sc = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(sc);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = size;
+    bmi.bmiHeader.biHeight = -size;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    HBITMAP hbm = CreateDIBSection(sc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, sc);
+    if (!hbm || !bits) { if (dc) DeleteDC(dc); return nullptr; }
+    HGDIOBJ old = SelectObject(dc, hbm);
+    HFONT hf = CreateFontW(-(int)lroundf(size * 0.62f), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Variable Text");
+    HGDIOBJ oldf = SelectObject(dc, hf);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, src == Src::Oc ? RGB(255, 255, 255) : RGB(100, 180, 255));
+    wchar_t buf[8]; swprintf_s(buf, L"%d", std::clamp(pct, 0, 99));
+    RECT rc = { 0, 0, size, size };
+    DrawTextW(dc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, oldf); DeleteObject(hf);
+    SelectObject(dc, old); DeleteDC(dc);
+    // Ensure crisp alpha on drawn pixels
+    uint8_t *px = reinterpret_cast<uint8_t *>(bits);
+    for (int i = 0; i < size * size; ++i) {
+        uint8_t b = px[i * 4 + 0], g = px[i * 4 + 1], r = px[i * 4 + 2];
+        uint8_t lum = std::max({ r, g, b });
+        if (lum > 10) px[i * 4 + 3] = 255;
+    }
+    HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
+    ICONINFO ii{ TRUE, 0, 0, mask, hbm };
+    HICON hi = CreateIconIndirect(&ii);
+    DeleteObject(hbm); DeleteObject(mask);
+    return hi;
+}
+
 static void tray_update(bool show_alerts = true) {
     if (!g_hwnd) return;
     std::string slots[2]; QuotaVal vals[kCatCount];
@@ -786,11 +830,13 @@ static void tray_update(bool show_alerts = true) {
         memcpy(vals, g_vals, sizeof(vals));
         if (show_alerts) alerts.swap(g_alert_queue);
     }
+    bool use_pct = (cfg::get().cuotas_tray_style == "percent");
     for (UINT uid = 1; uid <= 2; ++uid) {
         int ci = find_cat(slots[uid - 1]);
         if (ci < 0) continue;
         const auto &m = kCatalog[ci];
-        HICON hi = make_ring_icon(m.src, vals[ci].valid ? vals[ci].pct : 0);
+        int p = vals[ci].valid ? vals[ci].pct : 0;
+        HICON hi = use_pct ? make_percent_icon(m.src, p) : make_ring_icon(m.src, p);
         NOTIFYICONDATAW nid{};
         nid.cbSize = sizeof(nid);
         nid.hWnd = g_hwnd;
@@ -1006,7 +1052,7 @@ static void render_popup() {
     if (wy != g_pop_last_y) { SetWindowPos(g_hwnd, nullptr, g_pop_bx, wy, POP_W, POP_H, SWP_NOZORDER | SWP_NOACTIVATE); g_pop_last_y = wy; }
     if (!g_pop_surf.begin()) return;
     g_pop_surf.clear(0, 0, 0, 0);
-    g_pop_surf.glass_panel(0, 0, POP_W, POP_H, ui::ds::R_CARD, g_theme.dark);
+    g_pop_surf.glass_panel(0, 0, POP_W, POP_H, ui::card_radius(), g_theme.dark);
 
     std::string slots[2]; QuotaVal vals[kCatCount]; int64_t upd = 0; std::wstring err; bool busy = false;
     {
@@ -1062,7 +1108,7 @@ static void render_popup() {
             float bb = v.pct >= 60 ? ok_b : (v.pct >= 30 ? wa_b : bd_b);
             g_pop_surf.fill_round(bx, by, bw * used_f, 5.0f, 2.5f, br, bg, bb, 0.95f);
             float gone = window_gone_frac(i, v.reset);
-            if (gone >= 0.0f) {
+            if (gone >= 0.0f && cfg::get().cuotas_pacing_tick) {
                 float gx = bx + bw * gone;
                 g_pop_surf.line(gx, by - 3.0f, gx, by + 8.0f, 1.5f, fg, fg, fg, 0.72f);
             }
@@ -1088,7 +1134,7 @@ static void render_popup() {
         fg, fg, fg, g_theme.dark ? 0.16f : 0.12f);
     g_pop_surf.text(L"actualizar", (float)br.left, (float)br.top, (float)(br.right - br.left), (float)(br.bottom - br.top), 11.0f, 600, 1, fg, fg, fg, busy ? 0.45f : 0.94f);
 
-    g_pop_surf.glass_rim(0, 0, POP_W, POP_H, ui::ds::R_CARD, g_theme.dark);
+    g_pop_surf.glass_rim(0, 0, POP_W, POP_H, ui::card_radius(), g_theme.dark);
     g_pop_surf.end();
 }
 
@@ -1132,8 +1178,7 @@ static void show_hover(UINT uid) {
     position_above_tray(uid, POP_W, CHART_H, g_hov_bx, g_hov_by);
     double now = ui::now_sec();
     if (!g_hov_vis) {
-        ui::dark_frame(g_hover_hwnd, g_theme.dark);
-        ui::apply_acrylic(g_hover_hwnd, g_theme.dark, 0);
+        ui::apply_window_style(g_hover_hwnd, g_theme.dark, POP_W, CHART_H);
         g_hov_surf.open(&g_eng, g_hover_hwnd, POP_W, CHART_H);
         g_hov_tr.snap(0.0f); g_hov_tr.open(now);
         g_hov_vis = true; g_hov_closing = false;
@@ -1160,8 +1205,7 @@ static void show_popup(UINT uid) {
     refresh_charts();
     position_above_tray(uid, POP_W, POP_H, g_pop_bx, g_pop_by);
     double now = ui::now_sec();
-    ui::dark_frame(g_hwnd, g_theme.dark);
-    ui::apply_acrylic(g_hwnd, g_theme.dark, 0);
+    ui::apply_window_style(g_hwnd, g_theme.dark, POP_W, POP_H);
     g_pop_surf.open(&g_eng, g_hwnd, POP_W, POP_H);
     g_pop_tr.snap(0.0f); g_pop_tr.open(now);
     g_sel_pill_a.snap(0.0f);
@@ -1187,6 +1231,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_ERASEBKGND) return 1;
         if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if (msg == cfg::changed_msg()) {
+        g_theme.refresh();
+        ui::apply_window_style(g_hwnd, g_theme.dark, POP_W, POP_H);
+        ui::apply_window_style(g_hover_hwnd, g_theme.dark, POP_W, CHART_H);
+        tray_update(false);
+        if (g_pop_vis) render_popup();
+        if (g_hov_vis) render_hover();
+        return 0;
     }
     switch (msg) {
     case WM_ERASEBKGND: return 1;
@@ -1300,6 +1353,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_hov_vis) hide_hover();
             HMENU m = CreatePopupMenu();
             AppendMenuW(m, MF_STRING, 1, L"Actualizar");
+            AppendMenuW(m, MF_STRING, 3, L"Personalizar (Settings)\u2026");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, 2, L"Salir");
             POINT p; GetCursorPos(&p);
@@ -1307,7 +1361,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_hwnd, nullptr);
             DestroyMenu(m);
             if (cmd == 1) trigger_refresh();
-            else if (cmd == 2) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+            else if (cmd == 3) cph_open_settings();
+            else if (cmd == 2) PostMessageW(FindWindowW(CPH_SUPERVISOR_CLS, nullptr), WM_CPH_QUIT_ALL, 0, 0);
         }
         return 0;
     }
@@ -1329,12 +1384,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
-    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\PlasmaCuotasIaSingleInstance");
-    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+} // namespace
+
+int run_cuotas_module(HINSTANCE hi) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    timeBeginPeriod(1);
     load_config();
     save_config();
     g_theme.refresh();
@@ -1377,6 +1430,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     toc.join(); tag.join();
     if (g_wake_oc) CloseHandle(g_wake_oc);
     if (g_wake_ag) CloseHandle(g_wake_ag);
-    timeEndPeriod(1);
+    CoUninitialize();
     return 0;
 }

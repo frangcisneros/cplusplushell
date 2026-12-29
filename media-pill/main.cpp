@@ -1,4 +1,5 @@
 #include "../common/d2d.hpp"
+#include "../common/modules.hpp"
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
@@ -17,6 +18,7 @@
 #include <sstream>
 #include <cwctype>
 
+namespace {
 using namespace winrt;
 using namespace winrt::Windows::Media::Control;
 using namespace winrt::Windows::Storage::Streams;
@@ -338,9 +340,11 @@ static void lyrics_worker() {
 static std::wstring lyric_at_s(uint64_t key, double t_s) {
     std::lock_guard<std::mutex> lk(g_lyr_mtx);
     if (key == 0 || key != g_lyr_key || g_lyrics.empty()) return {};
+    // Positive lead offset shows each verse slightly ahead of the vocal onset so it reads right on time!
+    double adj_s = t_s + (cfg::get().media_lyrics_offset_ms / 1000.0);
     int idx = -1;
     for (int i = 0; i < (int)g_lyrics.size(); ++i) {
-        if (g_lyrics[i].at_s <= t_s) idx = i;
+        if (g_lyrics[i].at_s <= adj_s) idx = i;
         else break;
     }
     return idx >= 0 ? g_lyrics[idx].text : std::wstring{};
@@ -1044,8 +1048,8 @@ static ui::Spring g_hover_x = ui::Spring::follow(224.0f);
 static ui::Spring g_hover_a = ui::Spring::feedback(0.0f);
 static ui::Spring g_play_pulse = ui::Spring::bounce(1.0f);
 static ui::Spring g_pop_h = ui::Spring::emerge((float)MED_H);
-static ui::Spring g_verse_p = ui::Spring::verse(1.0f);
-static ui::Spring g_tb_verse_p = ui::Spring::verse(1.0f);
+static ui::Spring g_verse_p = ui::Spring::omega_zeta(1.0f, 28.0f, 0.94f);
+static ui::Spring g_tb_verse_p = ui::Spring::omega_zeta(1.0f, 28.0f, 0.94f);
 static std::wstring g_cur_lyric;
 static std::wstring g_tb_lyric;
 static ULONGLONG g_last_theme_ms = 0;
@@ -1054,16 +1058,20 @@ static int g_bottom_anchor_y = 0;
 static bool g_dock_top = false;
 
 static int compute_tb_width(bool media_available) {
+    const auto &sc = cfg::get();
+    bool show_lyr = media_available && sc.media_lyrics_mode == "left";
+    float lyr_w = (float)std::clamp(sc.media_lyrics_width, 100, 280);
+    float left_part = show_lyr ? (lyr_w + 10.0f) : 0.0f;
+    float tw = (float)std::clamp(sc.media_title_max_w, 140, 420);
+    float vw = sc.media_show_wave ? (8.0f + VIS_AREA_W) : 0.0f;
     // Rock-solid constant width whenever a player is active -> ZERO SetWindowPos jump/flicker on track skips!
-    float left_part = media_available ? (LYR_BOX_W + 10.0f) : 0.0f;
-    // [6 pad | fixed 176px wrapped lyric box | 10 gap | 32 cover | 8 gap | 160 text | 8 gap | 50 vis | 6 pad]
-    return (int)ceilf(6.0f + left_part + 32.0f + 8.0f + TB_TEXT_W + 8.0f + VIS_AREA_W + 6.0f);
+    return (int)ceilf(6.0f + left_part + 32.0f + 8.0f + tw + vw + 6.0f);
 }
 
 static void layout_taskbar(int w) {
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!taskbar || !g_tb_hwnd) return;
-    if (ui::is_fullscreen_on(taskbar)) {
+    if (cfg::get().media_hide_fullscreen && ui::is_fullscreen_on(taskbar)) {
         if (g_tb_shown) {
             ShowWindow(g_tb_hwnd, SW_HIDE);
             g_tb_shown = false;
@@ -1130,7 +1138,9 @@ static void render_taskbar(float dt) {
     g_tb_meta_p.step_norm(dt);
     float meta_a = std::clamp(g_tb_meta_p.value, 0.0f, 1.0f);
 
-    std::wstring lyr = (snap.available && snap.playing) ? lyric_at_s(snap.lyr_key, live_pos_ms(snap, now_s) / 1000.0) : std::wstring{};
+    const auto &sc = cfg::get();
+    bool show_tb_lyr = snap.available && snap.playing && sc.media_lyrics_mode == "left";
+    std::wstring lyr = show_tb_lyr ? lyric_at_s(snap.lyr_key, live_pos_ms(snap, now_s) / 1000.0) : std::wstring{};
     if (lyr != g_tb_lyric) {
         g_tb_lyric = lyr;
         g_tb_verse_p.snap(0.0f);
@@ -1164,7 +1174,8 @@ static void render_taskbar(float dt) {
     if (!g_tb_surf.begin()) return;
     g_tb_surf.clear(0, 0, 0, 0);
     g_tb_surf.update_art(snap.thumb, snap.thumb_key);
-    g_tb_surf.step_art_fade(dt);
+    if (sc.media_art_crossfade) g_tb_surf.step_art_fade(dt);
+    else g_tb_surf.art_fade = 1.0f;
     if (g_tb_surf.has_dom) ui::save_shared_accent(g_tb_surf.dom_r, g_tb_surf.dom_g, g_tb_surf.dom_b);
 
     bool tb_dark = g_theme.taskbar_dark;
@@ -1180,67 +1191,79 @@ static void render_taskbar(float dt) {
     float fg = tb_dark ? 1.0f : 0.08f;
     float sec_a = tb_dark ? 0.62f : 0.56f;
     // Measure actual title/artist width (cached!) and glide smoothly RIGHT-anchored inside the fixed window.
+    float max_tw = (float)std::clamp(sc.media_title_max_w, 140, 420);
+    float cfg_lyr_w = (float)std::clamp(sc.media_lyrics_width, 100, 280);
     std::wstring title = snap.available && !snap.title.empty() ? snap.title : L"Media";
     std::wstring artist = snap.available && !snap.artist.empty() ? snap.artist : (snap.available ? L"Playing" : L"No player");
     if (title != g_c_title || artist != g_c_artist) {
         g_c_title = title;
         g_c_artist = artist;
-        g_c_tw = std::clamp(std::max(g_tb_surf.measure(title, 12.5f, 500), g_tb_surf.measure(artist, 11.5f, 400)) + 2.0f, 38.0f, TB_TEXT_W);
+        g_c_tw = std::clamp(std::max(g_tb_surf.measure(title, 12.5f, 500), g_tb_surf.measure(artist, 11.5f, 400)) + 2.0f, 38.0f, max_tw);
     }
     if (!g_tb_tw_init) { g_tb_text_w.snap(g_c_tw); g_tb_tw_init = true; }
-    else g_tb_text_w.target = g_c_tw;
+    else g_tb_text_w.target = std::min(g_c_tw, max_tw);
     bool tw_moving = g_tb_text_w.step(dt);
-    float cur_tw = std::clamp(g_tb_text_w.value, 38.0f, TB_TEXT_W);
+    float cur_tw = std::clamp(g_tb_text_w.value, 38.0f, max_tw);
 
-    float vx0 = (float)tb_w - VIS_AREA_W - 6.0f;
-    float text_x_raw = vx0 - ui::ds::SP_SM - cur_tw;
+    float vx0 = (float)tb_w - (sc.media_show_wave ? VIS_AREA_W : 0.0f) - 6.0f;
+    float text_x_raw = vx0 - (sc.media_show_wave ? ui::ds::SP_SM : 0.0f) - cur_tw;
     float cover_sz = 32.0f, cover_y = (TB_H - cover_sz) * 0.5f;
     float cover_x_raw = text_x_raw - ui::ds::SP_SM - cover_sz;
     // Subpixel glide while moving (silky smooth!), pixel-snap when settled (razor sharp!).
     float text_x = tw_moving ? text_x_raw : floorf(text_x_raw);
     float cover_x = tw_moving ? cover_x_raw : floorf(cover_x_raw);
     float lyr_right = cover_x - 10.0f;
-    float lyr_x = std::max(6.0f, lyr_right - LYR_BOX_W);
+    float lyr_x = std::max(6.0f, lyr_right - cfg_lyr_w);
     float lyr_w = std::max(0.0f, lyr_right - lyr_x);
     g_tb_visual_left = cover_x;
 
     // Hover highlight hugs the active pill cluster cleanly.
     if (g_tb_hover) {
-        float hx = (snap.available && !g_tb_lyric.empty()) ? (lyr_x - 4.0f) : (cover_x - 6.0f);
-        g_tb_surf.fill_round(hx, 2.5f, (float)tb_w - hx - 0.5f, (float)TB_H - 5.0f, ui::ds::R_ITEM, fg, fg, fg, tb_dark ? ui::ds::HOVER_DARK : ui::ds::HOVER_LIGHT);
+        float hx = (show_tb_lyr && !g_tb_lyric.empty()) ? (lyr_x - 4.0f) : (cover_x - 6.0f);
+        g_tb_surf.fill_round(hx, 2.5f, (float)tb_w - hx - 0.5f, (float)TB_H - 5.0f, ui::item_radius(), fg, fg, fg, tb_dark ? ui::ds::HOVER_DARK : ui::ds::HOVER_LIGHT);
     }
 
     // Multi-line wrapped lyric box directly LEFT of album cover (cached width measurement!).
-    if (snap.available && !g_tb_lyric.empty() && lyr_w >= 80.0f) {
-        if (g_tb_lyric != g_c_lyr || fabsf(lyr_w - g_c_last_lyr_box) > 2.0f) {
-            g_c_lyr = g_tb_lyric;
+    if (show_tb_lyr && !g_tb_lyric.empty() && lyr_w >= 80.0f) {
+        std::wstring disp_lyr = sc.media_lyrics_icon ? (L"\u266A " + g_tb_lyric) : g_tb_lyric;
+        if (disp_lyr != g_c_lyr || fabsf(lyr_w - g_c_last_lyr_box) > 2.0f) {
+            g_c_lyr = disp_lyr;
             g_c_last_lyr_box = lyr_w;
-            g_c_lyr_multi = g_tb_surf.measure(g_tb_lyric, 12.0f, 500) > (lyr_w - 4.0f);
+            g_c_lyr_multi = sc.media_lyrics_two_lines && g_tb_surf.measure(disp_lyr, 12.0f, 500) > (lyr_w - 4.0f);
         }
         float fsz = g_c_lyr_multi ? 11.0f : 12.0f;
         float lh = g_c_lyr_multi ? 13.0f : 16.0f;
-        g_tb_surf.text_wrap(g_tb_lyric, lyr_x, 0.0f, lyr_w, (float)TB_H, fsz, 500, 2, lh, ac_r, ac_g, ac_b, 0.96f * lyr_vp);
+        if (sc.media_lyrics_two_lines) {
+            g_tb_surf.text_wrap(disp_lyr, lyr_x, 0.0f, lyr_w, (float)TB_H, fsz, 500, 2, lh, ac_r, ac_g, ac_b, 0.96f * lyr_vp);
+        } else {
+            g_tb_surf.text(disp_lyr, lyr_x, 0.0f, lyr_w, (float)TB_H, 12.0f, 500, 2, ac_r, ac_g, ac_b, 0.96f * lyr_vp);
+        }
     }
 
     // Tight 32x32 rounded album cover with smooth crossfade
-    if (!g_tb_surf.draw_art(cover_x, cover_y, cover_sz, cover_sz, ui::ds::R_THUMB, 1.0f)) {
-        g_tb_surf.fill_round(cover_x, cover_y, cover_sz, cover_sz, ui::ds::R_THUMB, ac_r, ac_g, ac_b, tb_dark ? 0.28f : 0.18f);
+    float r_th = ui::thumb_radius();
+    if (!g_tb_surf.draw_art(cover_x, cover_y, cover_sz, cover_sz, r_th, 1.0f)) {
+        g_tb_surf.fill_round(cover_x, cover_y, cover_sz, cover_sz, r_th, ac_r, ac_g, ac_b, tb_dark ? 0.28f : 0.18f);
         g_tb_surf.icon_music_note(cover_x + cover_sz * 0.5f, TB_H * 0.5f, 16.0f, ac_r, ac_g, ac_b, 1.0f);
     } else {
-        g_tb_surf.stroke_round(cover_x + 0.5f, cover_y + 0.5f, cover_sz - 1.0f, cover_sz - 1.0f, ui::ds::R_THUMB, ui::ds::BORDER_W, fg, fg, fg, tb_dark ? 0.16f : 0.12f);
+        g_tb_surf.stroke_round(cover_x + 0.5f, cover_y + 0.5f, cover_sz - 1.0f, cover_sz - 1.0f, r_th, ui::ds::BORDER_W, fg, fg, fg, tb_dark ? 0.16f : 0.12f);
     }
 
     g_tb_surf.text(title, text_x, 6.0f, cur_tw, 16.0f, 12.5f, 500, 0, fg, fg, fg, 0.96f * meta_a);
     g_tb_surf.text(artist, text_x, 21.0f, cur_tw, 16.0f, 11.5f, 400, 0, fg, fg, fg, sec_a * meta_a);
 
-    // 10 tight album-art-colored WASAPI FFT bars
-    float gap = std::clamp((VIS_AREA_W - VIS_BARS * VIS_BW) / (float)(VIS_BARS - 1), 1.0f, 3.0f);
-    float total = VIS_BARS * VIS_BW + (VIS_BARS - 1) * gap;
-    float start = vx0 + (VIS_AREA_W - total) * 0.5f;
-    for (int i = 0; i < VIS_BARS; ++i) {
-        float bh = 3.0f + std::clamp(g_vis[i], 0.0f, 1.0f) * 20.0f;
-        float bx = start + i * (VIS_BW + gap);
-        g_tb_surf.fill_round(bx, TB_H * 0.5f - bh * 0.5f, VIS_BW, bh, VIS_BW * 0.5f, ac_r, ac_g, ac_b, active ? 0.94f : 0.35f);
+    // Album-art-colored WASAPI FFT bars
+    if (sc.media_show_wave) {
+        int nb = std::clamp(sc.media_wave_bands, 6, VIS_BARS);
+        float gap = std::clamp((VIS_AREA_W - nb * VIS_BW) / (float)std::max(1, nb - 1), 1.0f, 3.0f);
+        float total = nb * VIS_BW + (nb - 1) * gap;
+        float start = vx0 + (VIS_AREA_W - total) * 0.5f;
+        for (int i = 0; i < nb; ++i) {
+            int bi = (i * VIS_BARS) / nb;
+            float bh = 3.0f + std::clamp(g_vis[bi], 0.0f, 1.0f) * 20.0f;
+            float bx = start + i * (VIS_BW + gap);
+            g_tb_surf.fill_round(bx, TB_H * 0.5f - bh * 0.5f, VIS_BW, bh, VIS_BW * 0.5f, ac_r, ac_g, ac_b, active ? 0.94f : 0.35f);
+        }
     }
     g_tb_surf.end();
 }
@@ -1281,18 +1304,28 @@ static void render_popup() {
     float ac_r = g_theme.ar, ac_g = g_theme.ag, ac_b = g_theme.ab;
     g_surf.art_accent(true, g_theme.ar, g_theme.ag, g_theme.ab, ac_r, ac_g, ac_b);
 
-    // Cover-bleed popup style (user selection!): full-bleed cover + rich dark readability scrim.
-    g_surf.fill_round(0, 0, (float)MED_W, (float)cur_h, ui::ds::R_CARD, 0x14/255.f, 0x15/255.f, 0x19/255.f, 1.0f);
-    if (g_surf.art_bmp) {
-        g_surf.draw_art(0, 0, (float)MED_W, (float)cur_h, ui::ds::R_CARD, 0.72f);
-        g_surf.fill_round_grad_v(0, 0, (float)MED_W, (float)cur_h, ui::ds::R_CARD,
-            0.04f, 0.05f, 0.08f, 0.54f, 0.04f, 0.05f, 0.08f, 0.86f);
+    // Configurable popup style (default: cover-bleed!)
+    const auto &sc = cfg::get();
+    float r_card = ui::card_radius();
+    float fg = 1.0f;
+    if (sc.media_popup_style == "compact-strip") {
+        g_surf.glass_panel(0, 0, (float)MED_W, (float)cur_h, r_card, g_theme.dark);
+        fg = g_theme.fg();
+    } else if (sc.media_popup_style == "smooth-card") {
+        g_surf.glass_panel(0, 0, (float)MED_W, (float)cur_h, r_card, g_theme.dark);
+        g_surf.fill_round_grad_v(0, 0, (float)MED_W, (float)cur_h, r_card, ac_r, ac_g, ac_b, g_theme.dark ? 0.22f : 0.14f, ac_r, ac_g, ac_b, 0.0f);
+        fg = g_theme.fg();
     } else {
-        g_surf.fill_round_grad_v(0, 0, (float)MED_W, (float)cur_h, ui::ds::R_CARD,
-            ac_r * 0.25f, ac_g * 0.25f, ac_b * 0.25f, 0.95f, 0.06f, 0.06f, 0.09f, 1.0f);
+        g_surf.fill_round(0, 0, (float)MED_W, (float)cur_h, r_card, 0x14/255.f, 0x15/255.f, 0x19/255.f, 1.0f);
+        if (g_surf.art_bmp) {
+            g_surf.draw_art(0, 0, (float)MED_W, (float)cur_h, r_card, 0.72f);
+            g_surf.fill_round_grad_v(0, 0, (float)MED_W, (float)cur_h, r_card,
+                0.04f, 0.05f, 0.08f, 0.54f, 0.04f, 0.05f, 0.08f, 0.86f);
+        } else {
+            g_surf.fill_round_grad_v(0, 0, (float)MED_W, (float)cur_h, r_card,
+                ac_r * 0.25f, ac_g * 0.25f, ac_b * 0.25f, 0.95f, 0.06f, 0.06f, 0.09f, 1.0f);
+        }
     }
-
-    float fg = 1.0f; // Always crisp white over cover-bleed scrim
     // Crisp 84x84 rounded album cover
     if (!g_surf.draw_art(14.0f, 14.0f, 84.0f, 84.0f, ui::ds::R_MEDIA, 1.0f)) {
         g_surf.fill_round(14.0f, 14.0f, 84.0f, 84.0f, ui::ds::R_MEDIA, ac_r, ac_g, ac_b, 0.28f);
@@ -1341,7 +1374,7 @@ static void render_popup() {
         g_surf.text(g_cur_lyric, 14.0f, 111.0f + ly_off, MED_W - 28.0f, 22.0f, 12.0f, 600, 1, fg, fg, fg, 0.96f * la);
     }
 
-    g_surf.glass_rim(0, 0, (float)MED_W, (float)cur_h, ui::ds::R_CARD, true);
+    g_surf.glass_rim(0, 0, (float)MED_W, (float)cur_h, r_card, sc.media_popup_style == "cover-bleed" ? true : g_theme.dark);
     g_surf.end();
 }
 
@@ -1349,6 +1382,9 @@ static void toggle_popup(bool force_open) {
     double now_s = ui::now_sec();
     if (g_visible && !g_closing && !force_open) { g_closing = true; g_open_tr.close(now_s); return; }
     g_theme.refresh();
+    const auto &sc = cfg::get();
+    g_open_tr.open_dur = sc.motion_open_dur();
+    g_open_tr.close_dur = sc.motion_close_dur();
     RECT tb_rc{}, wa{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -1357,8 +1393,14 @@ static void toggle_popup(bool force_open) {
         MONITORINFO mi{ sizeof(mi) };
         if (GetMonitorInfoW(MonitorFromWindow(g_tb_hwnd, MONITOR_DEFAULTTONEAREST), &mi))
             wa = mi.rcWork;
-        int cluster_left = tb_rc.left + (int)lroundf(g_tb_visual_left);
-        g_base_x = (cluster_left + tb_rc.right - MED_W) / 2;
+        if (sc.media_popup_anchor == "bottom-left") {
+            g_base_x = wa.left + 14;
+        } else if (sc.media_popup_anchor == "bottom-right") {
+            g_base_x = wa.right - MED_W - 14;
+        } else {
+            int cluster_left = tb_rc.left + (int)lroundf(g_tb_visual_left);
+            g_base_x = (cluster_left + tb_rc.right - MED_W) / 2;
+        }
         g_base_x = std::clamp(g_base_x, (int)wa.left + 8, std::max((int)wa.left + 8, (int)wa.right - MED_W - 8));
         RECT tr{};
         bool have_tr = taskbar && GetWindowRect(taskbar, &tr);
@@ -1377,8 +1419,7 @@ static void toggle_popup(bool force_open) {
     g_base_y = g_dock_top ? g_bottom_anchor_y : (g_bottom_anchor_y - MED_H);
     g_frame_ms = ui::refresh_interval_ms();
     if (!g_visible) {
-        ui::dark_frame(g_hwnd, true);
-        ui::apply_acrylic(g_hwnd, true, 0);
+        ui::apply_window_style(g_hwnd, sc.media_popup_style == "cover-bleed" ? true : g_theme.dark, MED_W, MED_H);
         g_surf.open(&g_eng, g_hwnd, MED_W, MED_H);
         g_open_tr.snap(0.0f); g_open_tr.open(now_s);
         g_pop_h.snap((float)MED_H);
@@ -1409,12 +1450,20 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
         if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
             if (kb->vkCode == 'M' && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000))
                 PostMessageW(g_hwnd, WM_USER + 42, 0, 0);
+            else if (cfg::get().media_auto_popup && (kb->vkCode == VK_MEDIA_PLAY_PAUSE || kb->vkCode == VK_MEDIA_NEXT_TRACK || kb->vkCode == VK_MEDIA_PREV_TRACK))
+                PostMessageW(g_hwnd, WM_USER + 43, 0, 0);
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == cfg::changed_msg()) {
+        g_theme.refresh();
+        ui::apply_window_style(g_hwnd, cfg::get().media_popup_style == "cover-bleed" ? true : g_theme.dark, MED_W, g_last_win_h > 0 ? g_last_win_h : MED_H);
+        g_last_tb_w = 0; // trigger taskbar layout recalculation
+        return 0;
+    }
     if (hwnd == g_tb_hwnd) {
         if (msg == WM_ERASEBKGND) return 1;
         if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
@@ -1425,8 +1474,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_USER + 42:
-        if (ui::is_fullscreen_on(FindWindowW(L"Shell_TrayWnd", nullptr))) return 0;
+        if (cfg::get().media_hide_fullscreen && ui::is_fullscreen_on(FindWindowW(L"Shell_TrayWnd", nullptr))) return 0;
         toggle_popup(false);
+        return 0;
+    case WM_USER + 43:
+        if (cfg::get().media_hide_fullscreen && ui::is_fullscreen_on(FindWindowW(L"Shell_TrayWnd", nullptr))) return 0;
+        toggle_popup(true);
         return 0;
     case WM_TIMER: {
         double now_s = ui::now_sec();
@@ -1436,7 +1489,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (now - s_last_fs_ms > 250 || g_tb_fs_hidden) {
             s_last_fs_ms = now;
             HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
-            if (taskbar && ui::is_fullscreen_on(taskbar)) {
+            if (cfg::get().media_hide_fullscreen && taskbar && ui::is_fullscreen_on(taskbar)) {
                 if (g_tb_shown) { ShowWindow(g_tb_hwnd, SW_HIDE); g_tb_shown = false; }
                 if (g_visible) { g_visible = g_closing = false; g_last_win_y = -99999; g_last_win_h = -1; g_last_alpha = -1; ShowWindow(hwnd, SW_HIDE); g_surf.close_rt(); }
                 g_vis_paused.store(true);
@@ -1514,12 +1567,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
-    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\CppMediaPillSingleInstance");
-    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+} // namespace
+
+int run_media_module(HINSTANCE hi) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    timeBeginPeriod(1);
     g_theme.refresh();
     g_eng.init();
 
@@ -1565,6 +1616,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     if (g_gsmtc_wake) CloseHandle(g_gsmtc_wake);
     if (g_lyr_wake) CloseHandle(g_lyr_wake);
     if (g_hook) UnhookWindowsHookEx(g_hook);
-    timeEndPeriod(1);
+    CoUninitialize();
     return 0;
 }

@@ -1,4 +1,5 @@
 #include "../common/d2d.hpp"
+#include "../common/modules.hpp"
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <audiopolicy.h>
@@ -6,6 +7,8 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <physicalmonitorenumerationapi.h>
 #include <highlevelmonitorconfigurationapi.h>
+
+namespace {
 
 static constexpr int VOL_W = 248;
 static constexpr int VOL_COLLAPSED_H = 48;
@@ -522,29 +525,60 @@ static void render_frame() {
     if (!g_surf.begin()) return;
     g_surf.clear(0, 0, 0, 0);
 
-    g_surf.glass_panel(0, 0, (float)VOL_W, (float)h, ui::ds::R_CARD, g_theme.dark);
+    g_surf.glass_panel(0, 0, (float)VOL_W, (float)h, ui::card_radius(), g_theme.dark);
 
+    const auto &sc = cfg::get();
     float fg = g_theme.fg();
     float gray = g_theme.dark ? 0.58f : 0.45f;
     float ar = g_theme.ar * (1.0f - mm) + gray * mm;
     float ag = g_theme.ag * (1.0f - mm) + gray * mm;
     float ab = g_theme.ab * (1.0f - mm) + gray * mm;
+    float r_card = ui::card_radius();
 
-    // Master row — Liquid Fill Meter (user selection: block-meter!)
-    // Clipped strictly to [0, fill_w] so left corners follow R_CARD (8px) and right edge is razor-straight.
+    // Master row style (default: block-meter Liquid Fill clipped strictly to [0, fill_w])
     float fill_w = std::clamp((float)VOL_W * mv, 0.0f, (float)VOL_W);
-    if (fill_w > 1.0f && g_surf.rt) {
-        g_surf.rt->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, fill_w, (float)VOL_COLLAPSED_H), D2D1_ANTIALIAS_MODE_ALIASED);
-        g_surf.fill_round(0, 0, (float)VOL_W, (float)VOL_COLLAPSED_H, ui::ds::R_CARD, ar, ag, ab, g_theme.dark ? 0.34f : 0.24f);
-        g_surf.rt->PopAxisAlignedClip();
+    if (sc.vol_style == "fluent-refined") {
+        float tx = 48.0f, tw = (float)(VOL_W - 128);
+        g_surf.icon_speaker(24.0f, 24.0f, 17.0f, mv, g_muted, fg, fg, fg, g_muted ? 0.62f : 0.96f);
+        g_surf.fill_round(tx, 22.0f, tw, 4.0f, 2.0f, fg, fg, fg, ui::ds::TRACK_A);
+        g_surf.fill_round(tx, 22.0f, tw * mv, 4.0f, 2.0f, ar, ag, ab, 0.96f);
+        draw_thumb(tx + tw * mv, 24.0f, g_thumb_r.value, 1.0f, g_muted);
+    } else if (sc.vol_style == "minimal-line") {
+        g_surf.icon_speaker(24.0f, 24.0f, 17.0f, mv, g_muted, fg, fg, fg, g_muted ? 0.62f : 0.96f);
+        std::wstring mlbl = L"Volume";
+        for (auto &d : g_devices) if (d.is_default) {
+            mlbl = (d.kind == 2) ? L"Headphones" : (d.kind == 1 ? L"Bluetooth" : L"Speakers");
+            break;
+        }
+        g_surf.text(mlbl, 44.0f, 8.0f, 118.0f, 32.0f, 13.0f, 600, 0, fg, fg, fg, g_muted ? 0.58f : 0.96f);
+        g_surf.fill_round(10.0f, (float)VOL_COLLAPSED_H - 5.0f, (float)(VOL_W - 20), 3.0f, 1.5f, fg, fg, fg, 0.14f);
+        g_surf.fill_round(10.0f, (float)VOL_COLLAPSED_H - 5.0f, (float)(VOL_W - 20) * mv, 3.0f, 1.5f, ar, ag, ab, 0.98f);
+    } else if (sc.vol_style == "smooth-pill") {
+        if (fill_w > 1.0f) {
+            g_surf.fill_round(6.0f, 6.0f, (float)(VOL_W - 12), 36.0f, std::min(r_card, 10.0f), fg, fg, fg, g_theme.dark ? 0.06f : 0.05f);
+            g_surf.fill_round(6.0f, 6.0f, std::max(8.0f, (float)(VOL_W - 12) * mv), 36.0f, std::min(r_card, 10.0f), ar, ag, ab, g_theme.dark ? 0.34f : 0.24f);
+        }
+        g_surf.icon_speaker(24.0f, 24.0f, 17.0f, mv, g_muted, fg, fg, fg, g_muted ? 0.62f : 0.96f);
+        std::wstring mlbl = L"Volume";
+        for (auto &d : g_devices) if (d.is_default) {
+            mlbl = (d.kind == 2) ? L"Headphones" : (d.kind == 1 ? L"Bluetooth" : L"Speakers");
+            break;
+        }
+        g_surf.text(mlbl, 44.0f, 8.0f, 118.0f, 32.0f, 13.0f, 600, 0, fg, fg, fg, g_muted ? 0.58f : 0.96f);
+    } else {
+        if (fill_w > 1.0f && g_surf.rt) {
+            g_surf.rt->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, fill_w, (float)VOL_COLLAPSED_H), D2D1_ANTIALIAS_MODE_ALIASED);
+            g_surf.fill_round(0, 0, (float)VOL_W, (float)VOL_COLLAPSED_H, r_card, ar, ag, ab, g_theme.dark ? 0.34f : 0.24f);
+            g_surf.rt->PopAxisAlignedClip();
+        }
+        g_surf.icon_speaker(24.0f, 24.0f, 17.0f, mv, g_muted, fg, fg, fg, g_muted ? 0.62f : 0.96f);
+        std::wstring mlbl = L"Volume";
+        for (auto &d : g_devices) if (d.is_default) {
+            mlbl = (d.kind == 2) ? L"Headphones" : (d.kind == 1 ? L"Bluetooth" : L"Speakers");
+            break;
+        }
+        g_surf.text(mlbl, 44.0f, 8.0f, 118.0f, 32.0f, 13.0f, 600, 0, fg, fg, fg, g_muted ? 0.58f : 0.96f);
     }
-    g_surf.icon_speaker(24.0f, 24.0f, 17.0f, mv, g_muted, fg, fg, fg, g_muted ? 0.62f : 0.96f);
-    std::wstring mlbl = L"Volume";
-    for (auto &d : g_devices) if (d.is_default) {
-        mlbl = (d.kind == 2) ? L"Headphones" : (d.kind == 1 ? L"Bluetooth" : L"Speakers");
-        break;
-    }
-    g_surf.text(mlbl, 44.0f, 8.0f, 118.0f, 32.0f, 13.0f, 600, 0, fg, fg, fg, g_muted ? 0.58f : 0.96f);
     wchar_t pct[16]; swprintf_s(pct, L"%d%%", (int)lroundf(g_master * 100.0f));
     g_surf.text_tabular(pct, (float)(VOL_W - 82), 8.0f, 44.0f, 32.0f, 14.0f, 700, 2, fg, fg, fg, g_muted ? 0.55f : 0.98f);
     g_surf.icon_chevron(VOL_W - 20.0f, 24.0f, 10.5f, g_chev.value * 180.0f, fg, fg, fg, 0.86f);
@@ -616,20 +650,22 @@ static void render_frame() {
         }
     }
 
-    g_surf.glass_rim(0, 0, (float)VOL_W, (float)h, ui::ds::R_CARD, g_theme.dark);
+    g_surf.glass_rim(0, 0, (float)VOL_W, (float)h, r_card, g_theme.dark);
     g_surf.end();
 }
 
 static void open_vol(bool expand_too) {
     g_theme.refresh();
+    const auto &sc = cfg::get();
+    g_open_tr.open_dur = sc.motion_open_dur();
+    g_open_tr.close_dur = sc.motion_close_dur();
     RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     g_base_x = wa.left + (wa.right - wa.left - VOL_W) / 2;
     g_bottom_y = wa.bottom - 16;
     g_frame_ms = ui::refresh_interval_ms();
     double now = ui::now_sec();
     if (!g_visible) {
-        ui::dark_frame(g_hwnd, g_theme.dark);
-        ui::apply_acrylic(g_hwnd, g_theme.dark, 0);
+        ui::apply_window_style(g_hwnd, g_theme.dark, VOL_W, VOL_COLLAPSED_H);
         refresh_devices();
         g_surf.open(&g_eng, g_hwnd, VOL_W, VOL_COLLAPSED_H);
         g_open_tr.snap(0.0f);
@@ -682,7 +718,7 @@ static void render_osd() {
     if (!g_osd_surf.begin()) return;
     g_osd_surf.clear(0, 0, 0, 0);
 
-    g_osd_surf.glass_panel(0, 0, (float)g_osd_w, (float)OSD_H, ui::ds::R_CARD, g_theme.dark);
+    g_osd_surf.glass_panel(0, 0, (float)g_osd_w, (float)OSD_H, ui::card_radius(), g_theme.dark);
 
     float fg = g_theme.fg();
     bool accent_icon = (g_osd_kind == OsdKind::Device) || g_osd_lock_on;
@@ -703,13 +739,16 @@ static void render_osd() {
     float io = 0.25f + bp * 0.75f;
     g_osd_surf.fill_round((float)g_osd_w * 0.5f - iw * 0.5f, (float)OSD_H - 9.0f, iw, 3.0f, 1.5f, g_theme.ar, g_theme.ag, g_theme.ab, io);
 
-    g_osd_surf.glass_rim(0, 0, (float)g_osd_w, (float)OSD_H, ui::ds::R_CARD, g_theme.dark);
+    g_osd_surf.glass_rim(0, 0, (float)g_osd_w, (float)OSD_H, ui::card_radius(), g_theme.dark);
     g_osd_surf.end();
 }
 
 static void show_osd(OsdKind kind, const std::wstring &text, int dev_kind, bool lock_on) {
     if (!g_osd_hwnd) return;
     g_theme.refresh();
+    const auto &sc = cfg::get();
+    g_osd_tr.open_dur = sc.motion_open_dur();
+    g_osd_tr.close_dur = sc.motion_close_dur();
     g_osd_kind = kind;
     g_osd_text = text;
     g_osd_dev_kind = dev_kind;
@@ -731,8 +770,7 @@ static void show_osd(OsdKind kind, const std::wstring &text, int dev_kind, bool 
     g_frame_ms = ui::refresh_interval_ms();
     float bar_target = (kind == OsdKind::Device || lock_on) ? 1.0f : 0.0f;
     if (!g_osd_visible) {
-        ui::dark_frame(g_osd_hwnd, g_theme.dark);
-        ui::apply_acrylic(g_osd_hwnd, g_theme.dark, 0);
+        ui::apply_window_style(g_osd_hwnd, g_theme.dark, g_osd_w, OSD_H);
         g_osd_surf.open(&g_eng, g_osd_hwnd, g_osd_w, OSD_H);
         g_osd_tr.snap(0.0f);
         g_osd_tr.open(now);
@@ -783,18 +821,30 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    if (msg == cfg::changed_msg()) {
+        g_theme.refresh();
+        ui::apply_window_style(g_hwnd, g_theme.dark, VOL_W, g_last_win_h > 0 ? g_last_win_h : VOL_COLLAPSED_H);
+        ui::apply_window_style(g_osd_hwnd, g_theme.dark, g_osd_w, OSD_H);
+        if (g_visible) render_frame();
+        if (g_osd_visible) render_osd();
+        return 0;
+    }
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_USER + 40: {
         read_master();
+        const auto &sc = cfg::get();
+        float step = std::clamp(sc.vol_step, 1, 10) / 100.0f;
         g_last_self_ms = GetTickCount64();
         if (wp == VK_VOLUME_UP) {
-            g_master = std::clamp(g_master + 0.02f, 0.0f, 1.0f); g_muted = false;
+            g_master = std::clamp(g_master + step, 0.0f, 1.0f); g_muted = false;
             if (g_ep) { g_ep->SetMute(FALSE, nullptr); g_ep->SetMasterVolumeLevelScalar(g_master, nullptr); }
+            if (sc.vol_chime) MessageBeep(0xFFFFFFFF);
         } else if (wp == VK_VOLUME_DOWN) {
-            g_master = std::clamp(g_master - 0.02f, 0.0f, 1.0f);
+            g_master = std::clamp(g_master - step, 0.0f, 1.0f);
             if (g_ep) g_ep->SetMasterVolumeLevelScalar(g_master, nullptr);
+            if (sc.vol_chime) MessageBeep(0xFFFFFFFF);
         } else if (wp == VK_VOLUME_MUTE) {
             g_muted = !g_muted; if (g_ep) g_ep->SetMute(g_muted ? TRUE : FALSE, nullptr);
         }
@@ -814,7 +864,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             refresh_devices();
             refresh_sessions();
         }
-        if (GetTickCount64() - g_last_self_dev_ms > 500) {
+        if (GetTickCount64() - g_last_self_dev_ms > 500 && cfg::get().osd_output_device) {
             std::wstring nl = dev.name;
             for (auto &c : nl) c = (wchar_t)towlower(c);
             const wchar_t *short_name = (dev.kind == 2 ||
@@ -824,7 +874,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 nl.find(L"airpod") != std::wstring::npos ||
                 nl.find(L"buds") != std::wstring::npos) ? L"Headphones" :
                 (dev.kind == 1 ? L"Bluetooth" : L"Speakers");
-            show_osd(OsdKind::Device, short_name, dev.kind, true);
+            std::wstring label = (cfg::get().osd_label_mode == "full" && !dev.name.empty()) ? dev.name : short_name;
+            show_osd(OsdKind::Device, label, dev.kind, true);
         }
         return 0;
     }
@@ -836,11 +887,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER: {
         if (wp == 3) {
             KillTimer(hwnd, 3);
+            const auto &sc = cfg::get();
             bool on = (GetKeyState((int)g_pending_lock_vk) & 1) != 0;
             std::wstring label;
-            if (g_pending_lock_vk == VK_CAPITAL) label = on ? L"Caps Lock On" : L"Caps Lock Off";
-            else if (g_pending_lock_vk == VK_NUMLOCK) label = on ? L"Num Lock On" : L"Num Lock Off";
-            else if (g_pending_lock_vk == VK_SCROLL) label = on ? L"Scroll Lock On" : L"Scroll Lock Off";
+            if (g_pending_lock_vk == VK_CAPITAL && sc.osd_caps_lock) label = on ? L"Caps Lock On" : L"Caps Lock Off";
+            else if (g_pending_lock_vk == VK_NUMLOCK && sc.osd_num_lock) label = on ? L"Num Lock On" : L"Num Lock Off";
+            else if (g_pending_lock_vk == VK_SCROLL && sc.osd_scroll_lock) label = on ? L"Scroll Lock On" : L"Scroll Lock Off";
             if (!label.empty()) show_osd(OsdKind::Lock, label, 0, on);
             return 0;
         }
@@ -849,7 +901,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             float dt = (float)(now_s - g_osd_last_t);
             g_osd_last_t = now_s;
             ULONGLONG now = GetTickCount64();
-            if (!g_osd_closing && now - g_osd_show_ms > OSD_HIDE_MS) {
+            if (!g_osd_closing && now - g_osd_show_ms > (ULONGLONG)cfg::get().osd_duration_ms) {
                 g_osd_closing = true;
                 g_osd_tr.close(now_s);
             }
@@ -873,7 +925,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt; GetCursorPos(&pt); RECT rc{};
         bool over = GetWindowRect(hwnd, &rc) && PtInRect(&rc, pt);
         if (!g_closing && (over || g_drag_master || g_drag_sess >= 0 || g_drag_mon >= 0)) g_last_input_ms = now;
-        else if (!g_closing && now - g_last_input_ms > HIDE_MS) { g_closing = true; g_open_tr.close(now_s); }
+        else if (!g_closing && now - g_last_input_ms > (ULONGLONG)cfg::get().vol_auto_hide_ms) { g_closing = true; g_open_tr.close(now_s); }
 
         g_height.target = target_h();
         g_thumb_r.target = g_drag_master ? 3.7f : (g_hover_master ? 5.6f : 4.5f);
@@ -1017,7 +1069,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSEWHEEL: {
         int d = GET_WHEEL_DELTA_WPARAM(wp);
-        g_master = std::clamp(g_master + (d > 0 ? 0.02f : -0.02f), 0.0f, 1.0f);
+        float step = std::clamp(cfg::get().vol_step, 1, 10) / 100.0f;
+        g_master = std::clamp(g_master + (d > 0 ? step : -step), 0.0f, 1.0f);
         if (g_ep) g_ep->SetMasterVolumeLevelScalar(g_master, nullptr);
         g_last_input_ms = GetTickCount64();
         return 0;
@@ -1027,12 +1080,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
-    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\CppVolumePillSingleInstance");
-    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+} // namespace
+
+int run_volume_module(HINSTANCE hi) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    timeBeginPeriod(1);
     g_theme.refresh();
     g_eng.init();
 
@@ -1078,6 +1129,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     if (g_ep) { g_ep->UnregisterControlChangeNotify(&g_vol_cb); g_ep->Release(); }
     if (g_enum) { g_enum->UnregisterEndpointNotificationCallback(&g_dev_cb); g_enum->Release(); }
     if (g_hook) UnhookWindowsHookEx(g_hook);
-    timeEndPeriod(1);
+    CoUninitialize();
     return 0;
 }

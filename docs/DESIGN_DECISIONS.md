@@ -5,12 +5,14 @@ Este documento preserva **todas las decisiones de diseño e invariantes** pedida
 ---
 
 ## 1. Arquitectura general
-- **4 módulos standalone nativos C++20** (sin Electron, sin navegador, sin Cargo/Rust):
-  - `spotlight.exe` — lanzador (`Win`), apps, carpetas comunes, ajustes, calculadora, sistema y búsqueda Everything.
-  - `volume-pill.exe` — control de volumen maestro, mixer por app, brillo DDC/CI, selector/conexión Bluetooth y ventana OSD (`F8` / Caps/Num/Scroll Lock).
-  - `media-pill.exe` — widget de taskbar + visor emergente + FFT WASAPI + letras sincronizadas LRCLIB.
-  - `cuotas-ia.exe` — 2 íconos de anillo en bandeja del sistema (OpenCode Go + Antigravity), migrado del repo separado `cuotas-ia` (el cual ya fue eliminado).
-- **Build & deploy**: `build.ps1` compila los 4 en `dist/`; `scripts/install.ps1` instala en `%LOCALAPPDATA%\Programs\PlasmaAudioPill\`, limpia instalaciones legacy y los registra en `HKCU\...\Run`.
+- **1 solo ejecutable nativo C++20: `cplusplushell.exe`** (~800 KB, ~63 MB RAM, sin Electron, sin navegador, sin Cargo/Rust), con los 5 módulos aislados en hilos de UI independientes dentro del mismo proceso:
+  - `spotlight` — lanzador (`Win`), apps, carpetas comunes, ajustes, calculadora, sistema y búsqueda Everything.
+  - `volume-pill` — control de volumen maestro, mixer por app, brillo DDC/CI, selector/conexión Bluetooth y ventana OSD (`F8` / Caps/Num/Scroll Lock).
+  - `media-pill` — widget de taskbar + visor emergente + FFT WASAPI + letras sincronizadas LRCLIB.
+  - `cuotas-ia` — 2 íconos de anillo (o porcentaje) en bandeja del sistema (OpenCode Go + Antigravity), migrado del repo separado `cuotas-ia` (eliminado).
+  - `settings` — panel nativo buscable con secciones para personalizar cada módulo en vivo (`%APPDATA%\PlasmaAudioPill\settings.json` + broadcast `PlasmaSettingsChanged`).
+- **Build & deploy**: `build.ps1` compila `cplusplushell.exe` + el helper opcional `taskbar-tweaks.exe` / `taskbar-tap.dll` en `dist/`; `scripts/install.ps1` instala en `%LOCALAPPDATA%\Programs\cplusplushell\`, limpia instalaciones legacy y registra una única entrada `cplusplushell` en `HKCU\...\Run`.
+- **Sincronía de letras**: `media_lyrics_offset_ms` tiene default **`+350 ms`** (configurable de `-1500` a `+1500 ms` en Settings) y `g_tb_verse_p` / `g_verse_p` usan `omega = 28, zeta = 0.94` (~90 ms) para que cada verso aparezca justo cuando empieza a cantar el artista.
 
 ---
 

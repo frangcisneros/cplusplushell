@@ -53,15 +53,13 @@ function Save-Shot($x, $y, $w, $h, $name) {
   $g.Dispose(); $bmp.Dispose()
 }
 
-# 1. Process health & memory budget
-Write-Host "`n=== 1. Processes & Memory ===" -ForegroundColor Cyan
-foreach ($m in @("spotlight", "volume-pill", "media-pill", "cuotas-ia")) {
-  $p = Get-Process -Name $m -ErrorAction SilentlyContinue | Select-Object -First 1
-  Assert-Check "$m running" ($null -ne $p) "process not found"
-  if ($p) {
-    $mb = [math]::Round($p.WorkingSet64 / 1MB, 1)
-    Assert-Check "$m memory < 80 MB (${mb} MB)" ($mb -lt 80) "WS=${mb} MB"
-  }
+# 1. Process health & memory budget (single unified executable: cplusplushell.exe!)
+Write-Host "`n=== 1. Process & Memory ===" -ForegroundColor Cyan
+$p = Get-Process -Name "cplusplushell" -ErrorAction SilentlyContinue | Select-Object -First 1
+Assert-Check "cplusplushell running" ($null -ne $p) "process not found"
+if ($p) {
+  $mb = [math]::Round($p.WorkingSet64 / 1MB, 1)
+  Assert-Check "cplusplushell memory < 150 MB (${mb} MB)" ($mb -lt 150) "WS=${mb} MB"
 }
 
 # 2. Shared album-art accent file
@@ -289,6 +287,26 @@ if ($FullTransitions) {
     Save-Shot ($rc2.L - 8) ($rc2.T - 8) ($rc2.R - $rc2.L + 16) ($rc2.B - $rc2.T + 16) "e2e_cuotas_icon2.png"
     [E2EWin]::PostMessage($ci, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
     Start-Sleep -Milliseconds 260
+  }
+
+  # 7e. Settings window in-process
+  Write-Host "`n=== 8. Settings Window ===" -ForegroundColor Cyan
+  $sup = [E2EWin]::FindWindow("CplusplushellSupervisorWnd", "cplusplushell")
+  Assert-Check "Supervisor HWND exists" ($sup -ne [IntPtr]::Zero)
+  if ($sup -ne [IntPtr]::Zero) {
+    [E2EWin]::PostMessage($sup, 0x0464, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null # WM_CPH_OPEN_SETTINGS
+    Start-Sleep -Milliseconds 550
+    $st = [E2EWin]::FindWindow("CplusplushellSettingsWnd", "cplusplushell Settings")
+    Assert-Check "Settings window opened in-process" ($st -ne [IntPtr]::Zero -and [E2EWin]::IsWindowVisible($st))
+    if ($st -ne [IntPtr]::Zero) {
+      $rst = New-Object E2EWin+RECT
+      [E2EWin]::GetWindowRect($st, [ref]$rst) | Out-Null
+      Assert-Check "Settings size == 880x620 ($($rst.R-$rst.L)x$($rst.B-$rst.T))" (($rst.R - $rst.L) -eq 880 -and ($rst.B - $rst.T) -eq 620)
+      Save-Shot ($rst.L - 8) ($rst.T - 8) ($rst.R - $rst.L + 16) ($rst.B - $rst.T + 16) "e2e_settings.png"
+      [E2EWin]::PostMessage($st, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null # WM_CLOSE
+      Start-Sleep -Milliseconds 250
+      Assert-Check "Settings closes cleanly without killing suite" ($null -ne (Get-Process -Name "cplusplushell" -ErrorAction SilentlyContinue))
+    }
   }
 }
 

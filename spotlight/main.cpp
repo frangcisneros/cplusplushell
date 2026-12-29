@@ -1,4 +1,5 @@
 #include "../common/d2d.hpp"
+#include "../common/modules.hpp"
 #include <powrprof.h>
 #include <propkey.h>
 #include <shlguid.h>
@@ -9,6 +10,8 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+
+namespace {
 
 static constexpr int SPOT_W = 660;
 static constexpr int SPOT_INPUT_H = 60;
@@ -62,22 +65,23 @@ static std::wstring known_folder_path(REFKNOWNFOLDERID fid) {
     return out;
 }
 static void init_folders() {
-    if (!g_folders.empty()) return;
-    auto add = [&](const wchar_t *label, const std::wstring &path, std::vector<const wchar_t *> aliases) {
-        if (!path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+    g_folders.clear();
+    const auto &sc = cfg::get();
+    auto add = [&](bool on, const wchar_t *label, const std::wstring &path, std::vector<const wchar_t *> aliases) {
+        if (on && !path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
             g_folders.push_back({ label, path, std::move(aliases) });
     };
     std::wstring docs = known_folder_path(FOLDERID_Documents);
     std::wstring prof = known_folder_path(FOLDERID_Profile);
-    add(L"Downloads", known_folder_path(FOLDERID_Downloads), { L"downloads", L"descargas", L"down" });
-    add(L"Documents", docs, { L"documents", L"documentos", L"docs" });
-    add(L"Desktop", known_folder_path(FOLDERID_Desktop), { L"desktop", L"escritorio" });
-    add(L"GitHub", docs.empty() ? (prof + L"\\Documents\\Github") : (docs + L"\\Github"), { L"github", L"git", L"repos", L"codigo" });
-    add(L"Pictures", known_folder_path(FOLDERID_Pictures), { L"pictures", L"imagenes", L"fotos", L"img" });
-    add(L"Videos", known_folder_path(FOLDERID_Videos), { L"videos", L"peliculas" });
-    add(L"Music", known_folder_path(FOLDERID_Music), { L"music", L"musica" });
-    add(L"Home", prof, { L"home", L"inicio", L"usuario", L"profile" });
-    add(L"AppData", known_folder_path(FOLDERID_RoamingAppData), { L"appdata", L"roaming" });
+    add(sc.spot_folders_downloads, L"Downloads", known_folder_path(FOLDERID_Downloads), { L"downloads", L"descargas", L"down" });
+    add(sc.spot_folders_documents, L"Documents", docs, { L"documents", L"documentos", L"docs" });
+    add(sc.spot_folders_desktop, L"Desktop", known_folder_path(FOLDERID_Desktop), { L"desktop", L"escritorio" });
+    add(sc.spot_folders_github, L"GitHub", docs.empty() ? (prof + L"\\Documents\\Github") : (docs + L"\\Github"), { L"github", L"git", L"repos", L"codigo" });
+    add(sc.spot_folders_pictures, L"Pictures", known_folder_path(FOLDERID_Pictures), { L"pictures", L"imagenes", L"fotos", L"img" });
+    add(sc.spot_folders_videos, L"Videos", known_folder_path(FOLDERID_Videos), { L"videos", L"peliculas" });
+    add(sc.spot_folders_music, L"Music", known_folder_path(FOLDERID_Music), { L"music", L"musica" });
+    add(sc.spot_folders_home, L"Home", prof, { L"home", L"inicio", L"usuario", L"profile" });
+    add(sc.spot_folders_appdata, L"AppData", known_folder_path(FOLDERID_RoamingAppData), { L"appdata", L"roaming" });
 }
 
 static std::wstring to_lower(const std::wstring &s) {
@@ -478,7 +482,7 @@ static void ev_worker() {
             std::lock_guard<std::mutex> lk(g_ev_mtx);
             q = g_ev_req_q;
         }
-        auto hits = ev_ipc::search(q, 4);
+        auto hits = ev_ipc::search(q, (uint32_t)std::clamp(cfg::get().spot_everything_max, 3, 12));
         if (g_ev_req_gen.load() == gen) {
             std::lock_guard<std::mutex> lk(g_ev_mtx);
             g_ev_hits = std::move(hits);
@@ -501,9 +505,13 @@ static void refresh_results(bool merge_ev = false) {
     }
 
     std::wstring cv;
-    bool is_calc = eval_calc(g_query, cv);
+    bool is_calc = cfg::get().spot_calc && eval_calc(g_query, cv);
     if (is_calc) {
         g_results.push_back({ ItemKind::Calc, 0, false, false, 0, g_query + L"  =  " + cv, L"Enter to copy", cv });
+    }
+    // Quick entry to open cplusplushell Settings window in-process
+    if (word_prefix(L"cplusplushell settings ajustes config personalizar", ql)) {
+        g_results.push_back({ ItemKind::Uri, 0, false, false, 0, L"cplusplushell Settings", L"Personalizar m\u00f3dulos", L"cph:settings" });
     }
     for (auto &sd : kSys) {
         for (auto *a : sd.aliases) if (word_prefix(a, ql)) {
@@ -539,7 +547,7 @@ static void refresh_results(bool merge_ev = false) {
         g_results.push_back({ ItemKind::App, 0, p.e->running, false, p.hl, p.e->name, L"App", p.e->path });
     }
     // Non-blocking Everything file search (queue async; append hits when WM_USER+43 arrives).
-    if (!is_calc && ql.size() >= 3 && (int)g_results.size() < MAX_RESULTS) {
+    if (cfg::get().spot_everything && !is_calc && ql.size() >= 3 && (int)g_results.size() < MAX_RESULTS) {
         if (merge_ev) {
             std::lock_guard<std::mutex> lk(g_ev_mtx);
             if (g_ev_hits_gen == g_ev_req_gen.load()) {
@@ -590,7 +598,8 @@ static void launch_item(const SpotItem &it, bool as_admin) {
     } else if (it.kind == ItemKind::Calc) {
         copy_clip(it.target);
     } else if (it.kind == ItemKind::Uri) {
-        ShellExecuteW(nullptr, nullptr, it.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (it.target == L"cph:settings") cph_open_settings();
+        else ShellExecuteW(nullptr, nullptr, it.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     } else if (it.kind == ItemKind::Sys) {
         if (it.sys_code == 1) ShellExecuteW(nullptr, nullptr, L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE);
         else if (it.sys_code == 2) SetSuspendState(0, 0, 0);
@@ -618,7 +627,12 @@ static void render_frame() {
     g_surf.clear(0, 0, 0, 0);
 
     // Smooth layered glass surface over real Windows 11 DWM Acrylic
-    g_surf.glass_panel(0, 0, (float)SPOT_W, (float)h, ui::ds::R_CARD, g_theme.dark);
+    float r_card = ui::card_radius();
+    g_surf.glass_panel(0, 0, (float)SPOT_W, (float)h, r_card, g_theme.dark);
+    if (cfg::get().spot_style == "apple-airy") {
+        float fg0 = g_theme.fg();
+        g_surf.fill_round_grad_v(0, 0, (float)SPOT_W, (float)SPOT_INPUT_H, r_card, fg0, fg0, fg0, g_theme.dark ? 0.04f : 0.06f, fg0, fg0, fg0, 0.0f);
+    }
 
     float fg = g_theme.fg(), sa = g_theme.sec_a();
     g_surf.icon_search(30.0f, SPOT_INPUT_H * 0.5f, 20.0f, fg, fg, fg, 0.65f);
@@ -721,7 +735,7 @@ static void render_frame() {
         }
     }
 
-    g_surf.glass_rim(0, 0, (float)SPOT_W, (float)h, ui::ds::R_CARD, g_theme.dark);
+    g_surf.glass_rim(0, 0, (float)SPOT_W, (float)h, ui::card_radius(), g_theme.dark);
     g_surf.end();
 }
 
@@ -744,8 +758,7 @@ static void toggle_open() {
     GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
     g_base_x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - SPOT_W) / 2;
     g_base_y = mi.rcWork.top + (int)((mi.rcWork.bottom - mi.rcWork.top) * 0.20f);
-    ui::dark_frame(g_hwnd, g_theme.dark);
-    ui::apply_acrylic(g_hwnd, g_theme.dark, 0);
+    ui::apply_window_style(g_hwnd, g_theme.dark, SPOT_W, SPOT_INPUT_H);
     g_surf.open(&g_eng, g_hwnd, SPOT_W, SPOT_INPUT_H);
     double now = ui::now_sec();
     g_open_tr.snap(0.0f); g_open_tr.open(now);
@@ -781,7 +794,7 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
                 } else if (up && g_win_down) {
                     g_win_down = false;
                     bool other = (GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState(VK_MENU) & 0x8000) || (GetAsyncKeyState(VK_SHIFT) & 0x8000);
-                    if (!g_win_dirty && !other) { tap_noop(); PostMessageW(g_hwnd, WM_USER + 42, 0, 0); }
+                    if (!g_win_dirty && !other && cfg::get().spot_win_key) { tap_noop(); PostMessageW(g_hwnd, WM_USER + 42, 0, 0); }
                 }
             } else if (down && g_win_down) g_win_dirty = true;
         }
@@ -790,6 +803,12 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
 }
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == cfg::changed_msg()) {
+        g_theme.refresh();
+        ui::apply_window_style(g_hwnd, g_theme.dark, SPOT_W, g_last_win_h > 0 ? g_last_win_h : SPOT_INPUT_H);
+        if (g_visible) render_frame();
+        return 0;
+    }
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_USER + 42: toggle_open(); return 0;
@@ -897,12 +916,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
-    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\CppSpotlightSingleInstance");
-    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+} // namespace
+
+int run_spotlight_module(HINSTANCE hi) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    timeBeginPeriod(1);
     g_theme.refresh();
     g_eng.init();
 
@@ -932,6 +949,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     tev.join();
     if (g_ev_wake) CloseHandle(g_ev_wake);
     if (g_hook) UnhookWindowsHookEx(g_hook);
-    timeEndPeriod(1);
+    CoUninitialize();
     return 0;
 }
