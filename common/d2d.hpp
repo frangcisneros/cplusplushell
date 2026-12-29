@@ -301,15 +301,15 @@ inline void ensure_accent_contrast(bool dark, float &r, float &g, float &b) {
         h /= 6.0f;
     }
     if (dark) {
-        // Dark surface (#141519): push toward bright, crisp lightness so accent pops effortlessly
-        if (l < 0.64f) l = 0.64f + (l * 0.14f);
-        l = std::clamp(l, 0.64f, 0.84f);
-        if (s > 0.08f) s = std::clamp(s * 1.18f, 0.42f, 0.90f);
+        // Dark surface (#141519): gently lift only genuinely dark hues (keep crimson RED, not pink!)
+        if (l < 0.48f) l = 0.44f + l * 0.28f;
+        l = std::clamp(l, 0.44f, 0.72f);
+        if (s > 0.08f) s = std::clamp(s * 1.15f, 0.35f, 0.92f);
     } else {
-        // Light surface (#FFFFFF): pull toward rich, darker jewel tone for strong contrast
-        if (l > 0.40f) l = 0.28f + (1.0f - l) * 0.18f;
-        l = std::clamp(l, 0.26f, 0.42f);
-        if (s > 0.08f) s = std::clamp(s * 1.22f, 0.48f, 0.92f);
+        // Light surface (#FFFFFF): gently deepen overly bright/pastel hues while preserving identity
+        if (l > 0.48f) l = 0.30f + (1.0f - l) * 0.32f;
+        l = std::clamp(l, 0.28f, 0.50f);
+        if (s > 0.08f) s = std::clamp(s * 1.18f, 0.38f, 0.92f);
     }
     if (s <= 1e-4f) { r = g = b = l; return; }
     auto hue2rgb = [](float p, float q, float t) {
