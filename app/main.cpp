@@ -29,7 +29,31 @@ static void launch_settings_thread() {
     });
 }
 
+static void apply_taskbar_tweaks_if_enabled() {
+    const auto &sc = cfg::get(true);
+    if (!sc.tb_hide_start && !sc.tb_hide_control_center) return;
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring p(exe);
+    auto sl = p.rfind(L'\\');
+    if (sl != std::wstring::npos) p.resize(sl);
+    p += L"\\taskbar-tweaks.exe";
+    if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        ShellExecuteW(nullptr, nullptr, p.c_str(), L"--apply", nullptr, SW_HIDE);
+    }
+}
+
 static LRESULT CALLBACK sup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static UINT s_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    if (msg == s_taskbar_created) {
+        SetTimer(hwnd, 1, 1500, nullptr);
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == 1) {
+        KillTimer(hwnd, 1);
+        apply_taskbar_tweaks_if_enabled();
+        return 0;
+    }
     if (msg == WM_CPH_OPEN_SETTINGS) {
         launch_settings_thread();
         return 0;
@@ -91,6 +115,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR lpCmd, int) {
     wc.lpszClassName = CPH_SUPERVISOR_CLS;
     RegisterClassW(&wc);
     g_sup_hwnd = CreateWindowExW(0, CPH_SUPERVISOR_CLS, L"cplusplushell", 0, 0, 0, 0, 0, nullptr, nullptr, hi, nullptr);
+    SetTimer(g_sup_hwnd, 1, 1500, nullptr); // Auto-apply taskbar tweaks on startup if enabled in settings.json
 
     // Each module runs cleanly on its own UI thread with its own D2D engine & message loop (zero cross-blocking!).
     std::thread t_spot([hi]() { run_spotlight_module(hi); });

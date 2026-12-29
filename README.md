@@ -41,7 +41,7 @@ Cada módulo corre en su propio hilo de UI dentro de **`cplusplushell.exe`** con
 
 - **Barra `block-meter` (Liquid Fill)** que reemplaza y oculta el OSD nativo de Windows.
 - **Panel expandible** con mezclador por app, brillo DDC/CI (`dxva2`), selector de salida con detección vía `PKEY_AudioEndpoint_FormFactor` y conexión/desconexión de auriculares Bluetooth.
-- **Avisos OSD** minimalistas al cambiar de salida (`F8` / SoundSwitch → `Headphones` / `Speakers`) y teclas de bloqueo (`Caps` / `Num` / `Scroll Lock`).
+- **Avisos OSD** minimalistas al cambiar el dispositivo de salida de audio (`Headphones` / `Speakers` / `Bluetooth`) y con teclas de bloqueo (`Caps` / `Num` / `Scroll Lock`).
 
 ---
 

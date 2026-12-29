@@ -485,6 +485,8 @@ struct Surface {
     std::unordered_map<std::wstring, ID2D1Bitmap *> icons;
     ID2D1Bitmap *art_bmp = nullptr;
     ID2D1Bitmap *prev_art_bmp = nullptr;
+    ID2D1Bitmap *art_thumb_bmp = nullptr;
+    ID2D1Bitmap *prev_art_thumb_bmp = nullptr;
     float art_fade = 1.0f;
     uint64_t art_key = 0;
     float dom_r = 0.40f, dom_g = 0.55f, dom_b = 0.90f;
@@ -516,6 +518,8 @@ struct Surface {
     void close_rt() {
         if (prev_art_bmp) { prev_art_bmp->Release(); prev_art_bmp = nullptr; }
         if (art_bmp) { art_bmp->Release(); art_bmp = nullptr; }
+        if (prev_art_thumb_bmp) { prev_art_thumb_bmp->Release(); prev_art_thumb_bmp = nullptr; }
+        if (art_thumb_bmp) { art_thumb_bmp->Release(); art_thumb_bmp = nullptr; }
         art_key = 0;
         art_fade = 1.0f;
         for (auto &kv : icons) if (kv.second) kv.second->Release();
@@ -932,9 +936,12 @@ struct Surface {
     void update_art(const std::vector<uint8_t> &bytes, uint64_t key) {
         if (!rt || key == art_key) return;
         if (prev_art_bmp) { prev_art_bmp->Release(); prev_art_bmp = nullptr; }
+        if (prev_art_thumb_bmp) { prev_art_thumb_bmp->Release(); prev_art_thumb_bmp = nullptr; }
         prev_art_bmp = art_bmp;
+        prev_art_thumb_bmp = art_thumb_bmp;
         art_bmp = nullptr;
-        art_fade = prev_art_bmp ? 0.0f : 1.0f;
+        art_thumb_bmp = nullptr;
+        art_fade = (prev_art_bmp || prev_art_thumb_bmp) ? 0.0f : 1.0f;
         art_key = key;
         has_dom = false;
         if (bytes.empty()) return;
@@ -948,7 +955,31 @@ struct Surface {
                     IWICFormatConverter *cv = nullptr;
                     if (SUCCEEDED(eng->wic->CreateFormatConverter(&cv)) && cv) {
                         if (SUCCEEDED(cv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
-                            rt->CreateBitmapFromWicBitmap(cv, nullptr, &art_bmp);
+                            UINT iw = 0, ih = 0;
+                            cv->GetSize(&iw, &ih);
+                            // High-quality Fant area-filtered popup cover (avoids bilinear aliasing on 640x640 -> 84x84!)
+                            if (iw > 360 || ih > 360) {
+                                UINT tw = iw >= ih ? 360 : std::max<UINT>(1, iw * 360 / ih);
+                                UINT th = ih >= iw ? 360 : std::max<UINT>(1, ih * 360 / iw);
+                                IWICBitmapScaler *sc_pop = nullptr;
+                                if (SUCCEEDED(eng->wic->CreateBitmapScaler(&sc_pop)) && sc_pop) {
+                                    if (SUCCEEDED(sc_pop->Initialize(cv, tw, th, WICBitmapInterpolationModeFant)))
+                                        rt->CreateBitmapFromWicBitmap(sc_pop, nullptr, &art_bmp);
+                                    sc_pop->Release();
+                                }
+                            }
+                            if (!art_bmp) rt->CreateBitmapFromWicBitmap(cv, nullptr, &art_bmp);
+
+                            // High-quality Fant area-filtered 48x48 taskbar thumbnail (razor-sharp, zero jagged downscaling!)
+                            IWICBitmapScaler *sc_th = nullptr;
+                            if (SUCCEEDED(eng->wic->CreateBitmapScaler(&sc_th)) && sc_th) {
+                                UINT th_w = (iw >= ih && ih > 0) ? std::max<UINT>(48, iw * 48 / ih) : 48;
+                                UINT th_h = (ih > iw && iw > 0) ? std::max<UINT>(48, ih * 48 / iw) : 48;
+                                if (SUCCEEDED(sc_th->Initialize(cv, th_w, th_h, WICBitmapInterpolationModeFant)))
+                                    rt->CreateBitmapFromWicBitmap(sc_th, nullptr, &art_thumb_bmp);
+                                sc_th->Release();
+                            }
+
                             // Extract dominant color from a 20x20 fast-scaled copy (avoids hitch on track skip).
                             IWICBitmapScaler *scaler = nullptr;
                             if (SUCCEEDED(eng->wic->CreateBitmapScaler(&scaler)) && scaler) {
@@ -1008,12 +1039,14 @@ struct Surface {
     bool step_art_fade(float dt) {
         if (art_fade >= 0.999f) {
             if (prev_art_bmp) { prev_art_bmp->Release(); prev_art_bmp = nullptr; }
+            if (prev_art_thumb_bmp) { prev_art_thumb_bmp->Release(); prev_art_thumb_bmp = nullptr; }
             art_fade = 1.0f;
             return false;
         }
         art_fade = std::min(1.0f, art_fade + std::clamp(dt, 0.001f, 0.050f) * 5.0f);
         if (art_fade >= 0.999f) {
             if (prev_art_bmp) { prev_art_bmp->Release(); prev_art_bmp = nullptr; }
+            if (prev_art_thumb_bmp) { prev_art_thumb_bmp->Release(); prev_art_thumb_bmp = nullptr; }
             art_fade = 1.0f;
             return false;
         }
@@ -1040,13 +1073,16 @@ struct Surface {
         return false;
     }
     bool draw_art(float x, float y, float rw, float rh, float rad, float a = 1.0f) {
-        if (!art_bmp && !prev_art_bmp) return false;
+        bool use_thumb = (rw <= 48.0f && rh <= 48.0f);
+        ID2D1Bitmap *cur = (use_thumb && art_thumb_bmp) ? art_thumb_bmp : art_bmp;
+        ID2D1Bitmap *prv = (use_thumb && prev_art_thumb_bmp) ? prev_art_thumb_bmp : prev_art_bmp;
+        if (!cur && !prv) return false;
         bool drew = false;
-        if (prev_art_bmp && art_fade < 0.999f) {
-            drew |= draw_art_bmp(prev_art_bmp, x, y, rw, rh, rad, a * (art_bmp ? (1.0f - art_fade) : (1.0f - art_fade)));
+        if (prv && art_fade < 0.999f) {
+            drew |= draw_art_bmp(prv, x, y, rw, rh, rad, a * (1.0f - art_fade));
         }
-        if (art_bmp) {
-            drew |= draw_art_bmp(art_bmp, x, y, rw, rh, rad, a * (prev_art_bmp ? art_fade : 1.0f));
+        if (cur) {
+            drew |= draw_art_bmp(cur, x, y, rw, rh, rad, a * (prv ? art_fade : 1.0f));
         }
         return drew;
     }

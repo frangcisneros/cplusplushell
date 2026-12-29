@@ -25,6 +25,18 @@ static bool read_revert_flag() {
     return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+static void tap_log(const char *msg) {
+    wchar_t tmp[MAX_PATH]{};
+    if (GetTempPathW(MAX_PATH, tmp) == 0) return;
+    std::wstring p = std::wstring(tmp) + L"cph_tap.log";
+    HANDLE h = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(h, msg, (DWORD)strlen(msg), &wr, nullptr);
+        CloseHandle(h);
+    }
+}
+
 class CphTap : public IObjectWithSite, public IVisualTreeServiceCallback2 {
     std::atomic<long> m_refs{1};
     IUnknown *m_site = nullptr;
@@ -36,34 +48,50 @@ class CphTap : public IObjectWithSite, public IVisualTreeServiceCallback2 {
 
     void apply_element(InstanceHandle handle, const std::wstring &type_name, const std::wstring &elem_name) {
         if (!m_diag || !handle) return;
-        bool is_start_cand = (type_name == L"Taskbar.ExperienceToggleButton" || elem_name == L"StartButton");
-        bool is_cc_cand = (type_name == L"SystemTray.OmniButton" && elem_name == L"ControlCenterButton");
+        bool is_start_cand = (type_name.find(L"ExperienceToggleButton") != std::wstring::npos ||
+                              elem_name == L"StartButton");
+        bool is_cc_cand = (type_name.find(L"OmniButton") != std::wstring::npos ||
+                           elem_name == L"ControlCenterButton");
         if (!is_start_cand && !is_cc_cand) return;
 
+        char dbg[256];
+        sprintf_s(dbg, "MATCH type=%ls name=%ls revert=%d start=%d cc=%d\n",
+            type_name.c_str(), elem_name.c_str(), m_revert ? 1 : 0, m_hide_start ? 1 : 0, m_hide_cc ? 1 : 0);
+        tap_log(dbg);
+
         IInspectable *insp = nullptr;
-        if (FAILED(m_diag->GetIInspectableFromHandle(handle, &insp)) || !insp) return;
+        HRESULT hr = m_diag->GetIInspectableFromHandle(handle, &insp);
+        if (FAILED(hr) || !insp) {
+            sprintf_s(dbg, "  GetIInspectable failed hr=0x%08lX\n", (unsigned long)hr);
+            tap_log(dbg);
+            return;
+        }
         try {
-            // attach_abi takes ownership of insp (single Release when obj exits scope — NO double-Release!)
             winrt::Windows::Foundation::IInspectable obj{ nullptr };
             winrt::attach_abi(obj, insp);
             auto fe = obj.try_as<winrt::Windows::UI::Xaml::FrameworkElement>();
             if (fe) {
-                if (is_start_cand) {
-                    auto aid = winrt::Windows::UI::Xaml::Automation::AutomationProperties::GetAutomationId(fe);
-                    if (aid == L"StartButton" || elem_name == L"StartButton") {
-                        bool hide = (!m_revert && m_hide_start);
-                        fe.Visibility(hide ? winrt::Windows::UI::Xaml::Visibility::Collapsed
-                                           : winrt::Windows::UI::Xaml::Visibility::Visible);
-                    }
+                auto aid = winrt::Windows::UI::Xaml::Automation::AutomationProperties::GetAutomationId(fe);
+                auto nm = fe.Name();
+                sprintf_s(dbg, "  FE Name=%ls Aid=%ls\n", nm.c_str(), aid.c_str());
+                tap_log(dbg);
+                if (aid == L"StartButton" || nm == L"StartButton" || elem_name == L"StartButton") {
+                    bool hide = (!m_revert && m_hide_start);
+                    fe.Visibility(hide ? winrt::Windows::UI::Xaml::Visibility::Collapsed
+                                       : winrt::Windows::UI::Xaml::Visibility::Visible);
+                    tap_log(hide ? "  -> HID StartButton!\n" : "  -> RESTORED StartButton!\n");
                 }
-                if (is_cc_cand) {
+                if (nm == L"ControlCenterButton" || elem_name == L"ControlCenterButton") {
                     bool hide = (!m_revert && m_hide_cc);
                     fe.MaxWidth(hide ? 0.0 : std::numeric_limits<double>::infinity());
                     fe.Opacity(hide ? 0.0 : 1.0);
                     fe.IsHitTestVisible(!hide);
+                    tap_log(hide ? "  -> HID ControlCenterButton!\n" : "  -> RESTORED ControlCenterButton!\n");
                 }
             }
-        } catch (...) {}
+        } catch (...) {
+            tap_log("  EXCEPTION in apply_element\n");
+        }
     }
 
 public:
@@ -109,13 +137,19 @@ public:
         m_hide_start = sc.tb_hide_start;
         m_hide_cc = sc.tb_hide_control_center;
 
+        char dbg[128];
+        sprintf_s(dbg, "SetSite called revert=%d start=%d cc=%d\n", m_revert?1:0, m_hide_start?1:0, m_hide_cc?1:0);
+        tap_log(dbg);
+
         if (SUCCEEDED(m_site->QueryInterface(__uuidof(IXamlDiagnostics), (void **)&m_diag)) && m_diag) {
             if (SUCCEEDED(m_site->QueryInterface(__uuidof(IVisualTreeService3), (void **)&m_vts)) && m_vts) {
                 // AdviseVisualTreeChange from a worker thread avoids hanging Advising::RunOnUIThread.
                 AddRef();
                 HANDLE th = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
                     auto *self = reinterpret_cast<CphTap *>(p);
-                    if (self->m_vts) self->m_vts->AdviseVisualTreeChange(self);
+                    HRESULT hr = self->m_vts ? self->m_vts->AdviseVisualTreeChange(self) : E_FAIL;
+                    char b[64]; sprintf_s(b, "AdviseVisualTreeChange hr=0x%08lX\n", (unsigned long)hr);
+                    tap_log(b);
                     self->Release();
                     return 0;
                 }, this, 0, nullptr);

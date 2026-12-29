@@ -220,6 +220,7 @@ inline std::string esc(const std::string &v) {
 }
 inline void parse_json(const std::string &text, Settings &cfg) {
     size_t i = 0;
+    if (text.size() >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF) i = 3;
     skip_ws(text, i);
     if (i >= text.size() || text[i] != '{') return;
     ++i;

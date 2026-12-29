@@ -1232,6 +1232,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    static UINT s_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    if (msg == s_taskbar_created) {
+        tray_update(false);
+        return 0;
+    }
     if (msg == cfg::changed_msg()) {
         g_theme.refresh();
         ui::apply_window_style(g_hwnd, g_theme.dark, POP_W, POP_H);

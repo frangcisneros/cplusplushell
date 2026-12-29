@@ -55,7 +55,8 @@ if (Test-Path $cfgPath) {
   $json = Get-Content $cfgPath -Raw | ConvertFrom-Json
   $json.tb_hide_start = $true
   $json.tb_hide_control_center = $true
-  $json | ConvertTo-Json -Depth 5 | Set-Content -Path $cfgPath -Encoding UTF8
+  $outJson = $json | ConvertTo-Json -Depth 5
+  [System.IO.File]::WriteAllText($cfgPath, $outJson, (New-Object System.Text.UTF8Encoding($false)))
   Write-Host "Enabled tb_hide_start=true, tb_hide_control_center=true"
 }
 
