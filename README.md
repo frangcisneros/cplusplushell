@@ -37,7 +37,7 @@ Windows 11 tiene un diseño bonito, pero sus utilidades cotidianas suelen sentir
 
 | Ajustes personalizables en vivo (`settings`) | Widget en la barra de tareas |
 | :---: | :---: |
-| <img src="docs/media/settings-demo.webp" alt="Demo de Settings" width="460" /> | ![Media taskbar](docs/screenshots/media-taskbar.png) |
+| <img src="docs/media/settings-demo.webp" alt="Demo de Settings" width="460" /> | ![Media taskbar](docs/showcase/media-taskbar.png) |
 
 ---
 
@@ -61,15 +61,15 @@ Además, todos los módulos comparten [`common/d2d.hpp`](common/d2d.hpp): curvas
 
 | Ajustes en vivo (`cplusplushell Settings`) | Cuotas IA (`editorial-clean`) |
 | --- | --- |
-| ![Settings](docs/screenshots/settings.png) | ![Cuotas IA](docs/screenshots/cuotas-ia.png) |
+| ![Settings](docs/showcase/settings.png) | ![Cuotas IA](docs/showcase/cuotas-ia.png) |
 
 | Visor `cover-bleed` | Mezclador + brillo + salidas |
 | --- | --- |
-| ![Media popup](docs/screenshots/media-popup.png) | ![Volume expanded](docs/screenshots/volume-expanded.png) |
+| ![Media popup](docs/showcase/media-popup.png) | ![Volume expanded](docs/showcase/volume-expanded.png) |
 
-| Spotlight (`down` → Carpetas + Everything) | Volumen `block-meter` | OSD (`Caps Lock` / `F8`) |
+| Spotlight (`down` → Carpetas + Everything) | Volumen `block-meter` | OSD (`Headphones` / `F8`) |
 | --- | --- | --- |
-| ![Spotlight](docs/screenshots/spotlight.png) | ![Volume collapsed](docs/screenshots/volume-collapsed.png) | ![OSD](docs/screenshots/osd.png) |
+| ![Spotlight](docs/showcase/spotlight.png) | ![Volume collapsed](docs/showcase/volume-collapsed.png) | ![OSD](docs/showcase/osd.png) |
 
 ---
 
@@ -105,8 +105,8 @@ cplusplushell/
 │   ├── DESIGN_DECISIONS.md       # Decisiones de diseño e invariantes del proyecto
 │   ├── STATE_MACHINE.md          # Máquinas de estado (Mermaid) de todos los módulos
 │   ├── style-picker.html         # Selector HTML interactivo de estilos
-│   ├── media/                    # Clips animados .webp grabados con ffmpeg
-│   └── screenshots/              # Capturas frescas generadas por verify-e2e.ps1
+│   ├── media/                    # Clips animados .webp simulados (Mi Nena Facebook)
+│   └── showcase/                 # Capturas simuladas unificadas (misma canción y acento)
 ├── scripts/
 │   ├── install.ps1               # Instala en %LOCALAPPDATA%\Programs\cplusplushell, autostart y lanza
 │   ├── uninstall.ps1             # Cierra proceso, quita autostart y elimina binarios
