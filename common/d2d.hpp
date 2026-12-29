@@ -285,6 +285,48 @@ inline bool load_shared_accent(float &out_r, float &out_g, float &out_b) {
     return true;
 }
 
+// ---------- Contrast-aware accent adjuster (perceptual HSL lightness targeting WCAG contrast) ----------
+inline void ensure_accent_contrast(bool dark, float &r, float &g, float &b) {
+    r = std::clamp(r, 0.0f, 1.0f);
+    g = std::clamp(g, 0.0f, 1.0f);
+    b = std::clamp(b, 0.0f, 1.0f);
+    float mx = std::max({ r, g, b }), mn = std::min({ r, g, b });
+    float d = mx - mn;
+    float h = 0.0f, s = 0.0f, l = (mx + mn) * 0.5f;
+    if (d > 1e-4f) {
+        s = (l > 0.5f) ? (d / (2.0f - mx - mn)) : (d / (mx + mn));
+        if (mx == r) h = fmodf((g - b) / d + (g < b ? 6.0f : 0.0f), 6.0f);
+        else if (mx == g) h = (b - r) / d + 2.0f;
+        else h = (r - g) / d + 4.0f;
+        h /= 6.0f;
+    }
+    if (dark) {
+        // Dark surface (#141519): push toward bright, crisp lightness so accent pops effortlessly
+        if (l < 0.64f) l = 0.64f + (l * 0.14f);
+        l = std::clamp(l, 0.64f, 0.84f);
+        if (s > 0.08f) s = std::clamp(s * 1.18f, 0.42f, 0.90f);
+    } else {
+        // Light surface (#FFFFFF): pull toward rich, darker jewel tone for strong contrast
+        if (l > 0.40f) l = 0.28f + (1.0f - l) * 0.18f;
+        l = std::clamp(l, 0.26f, 0.42f);
+        if (s > 0.08f) s = std::clamp(s * 1.22f, 0.48f, 0.92f);
+    }
+    if (s <= 1e-4f) { r = g = b = l; return; }
+    auto hue2rgb = [](float p, float q, float t) {
+        if (t < 0.0f) t += 1.0f;
+        if (t > 1.0f) t -= 1.0f;
+        if (t < 1.0f / 6.0f) return p + (q - p) * 6.0f * t;
+        if (t < 1.0f / 2.0f) return q;
+        if (t < 2.0f / 3.0f) return p + (q - p) * (2.0f / 3.0f - t) * 6.0f;
+        return p;
+    };
+    float q = (l < 0.5f) ? (l * (1.0f + s)) : (l + s - l * s);
+    float p = 2.0f * l - q;
+    r = hue2rgb(p, q, h + 1.0f / 3.0f);
+    g = hue2rgb(p, q, h);
+    b = hue2rgb(p, q, h - 1.0f / 3.0f);
+}
+
 // ---------- Theme & dynamic album-art accent (fallback: Windows accent) ----------
 struct Theme {
     bool dark = true;
@@ -318,23 +360,14 @@ struct Theme {
             ag = ((val >> 8) & 0xFF) / 255.0f;
             ab = ((val >> 16) & 0xFF) / 255.0f;
         }
-        auto adjust_lum = [&](float &r, float &g, float &b) {
-            float lum = 0.299f * r + 0.587f * g + 0.114f * b;
-            if (!dark && lum > 0.68f) { r *= 0.62f; g *= 0.62f; b *= 0.62f; }
-            else if (dark && lum < 0.30f) {
-                r = std::min(1.0f, r * 1.45f + 0.14f);
-                g = std::min(1.0f, g * 1.45f + 0.14f);
-                b = std::min(1.0f, b * 1.45f + 0.14f);
-            }
-        };
         if (sc.accent_mode == "custom") {
             float cr = 0, cg = 0, cb = 0;
-            if (sc.parse_accent_hex(cr, cg, cb)) { adjust_lum(cr, cg, cb); ar = cr; ag = cg; ab = cb; }
+            if (sc.parse_accent_hex(cr, cg, cb)) { ensure_accent_contrast(dark, cr, cg, cb); ar = cr; ag = cg; ab = cb; }
         } else if (sc.accent_mode == "album-shared") {
             // Override with last extracted album-art accent color (shared across all modules!)
             float sr = 0, sg = 0, sb = 0;
             if (load_shared_accent(sr, sg, sb)) {
-                adjust_lum(sr, sg, sb);
+                ensure_accent_contrast(dark, sr, sg, sb);
                 ar = sr; ag = sg; ab = sb;
             }
         }
@@ -963,17 +996,11 @@ struct Surface {
         stream->Release();
     }
 
-    // Contrast-safe dominant color adjusted for light/dark surfaces.
+    // Contrast-safe dominant color adjusted via HSL lightness for light/dark surfaces.
     void art_accent(bool dark, float fb_r, float fb_g, float fb_b, float &or_, float &og, float &ob) const {
         if (!has_dom) { or_ = fb_r; og = fb_g; ob = fb_b; return; }
         float r = dom_r, g = dom_g, b = dom_b;
-        float lum = 0.299f * r + 0.587f * g + 0.114f * b;
-        if (!dark && lum > 0.68f) { r *= 0.58f; g *= 0.58f; b *= 0.58f; }
-        else if (dark && lum < 0.30f) {
-            r = std::min(1.0f, r * 1.45f + 0.12f);
-            g = std::min(1.0f, g * 1.45f + 0.12f);
-            b = std::min(1.0f, b * 1.45f + 0.12f);
-        }
+        ensure_accent_contrast(dark, r, g, b);
         or_ = r; og = g; ob = b;
     }
 
