@@ -7,11 +7,12 @@ $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $modules = @(
   @{ Name = "spotlight";   RunName = "PlasmaSpotlight" },
   @{ Name = "volume-pill"; RunName = "PlasmaVolumePill" },
-  @{ Name = "media-pill";  RunName = "PlasmaMediaPill" }
+  @{ Name = "media-pill";  RunName = "PlasmaMediaPill" },
+  @{ Name = "cuotas-ia";   RunName = "PlasmaCuotasIa" }
 )
 
 # Stop running instances (new and legacy)
-Stop-Process -Name spotlight,volume-pill,media-pill,FluentFlyoutNative -Force -ErrorAction SilentlyContinue
+Stop-Process -Name spotlight,volume-pill,media-pill,cuotas-ia,cuotas-ia-bar,FluentFlyoutNative -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 
 # Build if any executable is missing
@@ -26,6 +27,18 @@ $legacyDir = Join-Path $env:LOCALAPPDATA "Programs\FluentFlyoutNative"
 if (Test-Path $legacyDir) {
   Remove-Item -LiteralPath $legacyDir -Recurse -Force -ErrorAction SilentlyContinue
   Write-Host "Removed legacy $legacyDir"
+}
+
+# Remove legacy Rust cuotas-ia-bar autostart & binary
+$legacyStartup = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\cuotas-ia-bar.vbs"
+if (Test-Path $legacyStartup) {
+  Remove-Item -LiteralPath $legacyStartup -Force -ErrorAction SilentlyContinue
+  Write-Host "Removed legacy $legacyStartup"
+}
+$legacyCuotasDir = Join-Path $env:LOCALAPPDATA "cuotas-ia-bar"
+if (Test-Path $legacyCuotasDir) {
+  Remove-Item -LiteralPath $legacyCuotasDir -Recurse -Force -ErrorAction SilentlyContinue
+  Write-Host "Removed legacy $legacyCuotasDir"
 }
 
 # Copy the 3 standalone executables

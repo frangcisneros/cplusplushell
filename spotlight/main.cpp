@@ -1,7 +1,14 @@
 #include "../common/d2d.hpp"
 #include <powrprof.h>
+#include <propkey.h>
+#include <shlguid.h>
+#include <shlobj.h>
+#include <tlhelp32.h>
 #include <cwctype>
 #include <unordered_set>
+#include <thread>
+#include <mutex>
+#include <atomic>
 
 static constexpr int SPOT_W = 660;
 static constexpr int SPOT_INPUT_H = 60;
@@ -11,11 +18,14 @@ static constexpr int ADMIN_BTN_W = 30;
 static constexpr int ADMIN_BTN_H = 30;
 static constexpr int ADMIN_BTN_RIGHT = 16;
 
-struct AppEntry { std::wstring name, lower, path; };
-enum class ItemKind { App, Calc, Sys, Uri };
+struct AppEntry { std::wstring name, lower, path; bool running = false; };
+enum class ItemKind { App, Calc, Sys, Uri, File };
 struct SpotItem {
     ItemKind kind = ItemKind::App;
     int sys_code = 0; // 1=shutdown,2=sleep,3=restart,4=lock
+    bool running = false;
+    bool is_folder = false;
+    uint64_t hl_mask = 0;
     std::wstring title, subtitle, target;
 };
 
@@ -42,6 +52,34 @@ static const SysDef kSys[] = {
     { 4, L"Lock", L"Lock session", { L"lock", L"bloquear" } },
 };
 
+// Quick access folders (user selection: all 9 common folders!)
+struct FolderEntry { std::wstring label, path; std::vector<const wchar_t *> aliases; };
+static std::vector<FolderEntry> g_folders;
+static std::wstring known_folder_path(REFKNOWNFOLDERID fid) {
+    PWSTR p = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(fid, 0, nullptr, &p)) && p) { out = p; CoTaskMemFree(p); }
+    return out;
+}
+static void init_folders() {
+    if (!g_folders.empty()) return;
+    auto add = [&](const wchar_t *label, const std::wstring &path, std::vector<const wchar_t *> aliases) {
+        if (!path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+            g_folders.push_back({ label, path, std::move(aliases) });
+    };
+    std::wstring docs = known_folder_path(FOLDERID_Documents);
+    std::wstring prof = known_folder_path(FOLDERID_Profile);
+    add(L"Downloads", known_folder_path(FOLDERID_Downloads), { L"downloads", L"descargas", L"down" });
+    add(L"Documents", docs, { L"documents", L"documentos", L"docs" });
+    add(L"Desktop", known_folder_path(FOLDERID_Desktop), { L"desktop", L"escritorio" });
+    add(L"GitHub", docs.empty() ? (prof + L"\\Documents\\Github") : (docs + L"\\Github"), { L"github", L"git", L"repos", L"codigo" });
+    add(L"Pictures", known_folder_path(FOLDERID_Pictures), { L"pictures", L"imagenes", L"fotos", L"img" });
+    add(L"Videos", known_folder_path(FOLDERID_Videos), { L"videos", L"peliculas" });
+    add(L"Music", known_folder_path(FOLDERID_Music), { L"music", L"musica" });
+    add(L"Home", prof, { L"home", L"inicio", L"usuario", L"profile" });
+    add(L"AppData", known_folder_path(FOLDERID_RoamingAppData), { L"appdata", L"roaming" });
+}
+
 static std::wstring to_lower(const std::wstring &s) {
     std::wstring o = s;
     for (auto &c : o) c = (wchar_t)towlower(c);
@@ -60,39 +98,47 @@ static bool word_prefix(const std::wstring &text, const std::wstring &q) {
     }
     return false;
 }
-static bool acronym_match(const std::wstring &name, const std::wstring &q) {
+static bool acronym_match(const std::wstring &name, const std::wstring &q, uint64_t &hl) {
     if (q.size() < 2) return false;
     for (wchar_t c : q) if (!iswalnum(c)) return false;
-    size_t qi = 0; bool at = true;
-    for (wchar_t c : name) {
+    size_t qi = 0; bool at = true; uint64_t mask = 0;
+    for (size_t i = 0; i < name.size(); ++i) {
+        wchar_t c = name[i];
         if (at && !is_sep(c)) {
             if (qi < q.size() && c == q[qi]) {
-                if (++qi == q.size()) return true;
+                if (i < 64) mask |= (1ULL << i);
+                if (++qi == q.size()) { hl |= mask; return true; }
             } else return false;
             at = false;
         } else if (is_sep(c)) at = true;
     }
-    return qi == q.size();
+    if (qi == q.size()) { hl |= mask; return true; }
+    return false;
 }
-static bool score_token(const std::wstring &name, const std::wstring &q, int &out) {
+static uint64_t span_mask(size_t pos, size_t len) {
+    if (pos >= 64 || len == 0) return 0;
+    size_t clen = std::min(len, 64 - pos);
+    return (clen >= 64 ? ~0ULL : ((1ULL << clen) - 1ULL)) << pos;
+}
+static bool score_token(const std::wstring &name, const std::wstring &q, int &out, uint64_t &hl) {
     if (q.empty()) return false;
-    if (name == q) { out = 1000; return true; }
-    if (name.rfind(q, 0) == 0) { out = 850 - (int)name.size(); return true; }
+    if (name == q) { out = 1000; hl |= span_mask(0, name.size()); return true; }
+    if (name.rfind(q, 0) == 0) { out = 850 - (int)name.size(); hl |= span_mask(0, q.size()); return true; }
     bool at = true;
     for (size_t i = 0; i < name.size(); ++i) {
         if (at && !is_sep(name[i]) && name.compare(i, q.size(), q) == 0) {
-            out = 700 - (int)i - (int)name.size(); return true;
+            out = 700 - (int)i - (int)name.size(); hl |= span_mask(i, q.size()); return true;
         }
         at = is_sep(name[i]);
     }
-    if (acronym_match(name, q)) { out = 550 - (int)name.size(); return true; }
+    if (acronym_match(name, q, hl)) { out = 550 - (int)name.size(); return true; }
     if (q.size() >= 3) {
         auto pos = name.find(q);
-        if (pos != std::wstring::npos) { out = 400 - (int)pos * 2 - (int)name.size(); return true; }
+        if (pos != std::wstring::npos) { out = 400 - (int)pos * 2 - (int)name.size(); hl |= span_mask(pos, q.size()); return true; }
     }
     return false;
 }
-static bool score_app(const std::wstring &name, const std::wstring &q, int &out) {
+static bool score_app(const std::wstring &name, const std::wstring &q, int &out, uint64_t &hl) {
     std::vector<std::wstring> toks;
     std::wstring cur;
     for (wchar_t c : q) {
@@ -101,8 +147,8 @@ static bool score_app(const std::wstring &name, const std::wstring &q, int &out)
     }
     if (!cur.empty()) toks.push_back(cur);
     if (toks.empty()) return false;
-    int sum = 0;
-    for (auto &t : toks) { int sc = 0; if (!score_token(name, t, sc)) return false; sum += sc; }
+    int sum = 0; hl = 0;
+    for (auto &t : toks) { int sc = 0; if (!score_token(name, t, sc, hl)) return false; sum += sc; }
     out = sum / (int)toks.size();
     return true;
 }
@@ -184,12 +230,14 @@ static std::vector<SpotItem> g_results;
 static int g_selected = 0, g_hover_admin = -1;
 static int g_base_x = 0, g_base_y = 0;
 static bool g_visible = false, g_closing = false, g_has_sel = false;
-static ui::Spring g_open_p(0.0f, 380.0f, 32.0f);
-static ui::Spring g_height((float)SPOT_INPUT_H, 360.0f, 30.0f);
-static ui::Spring g_sel_y((float)(SPOT_INPUT_H + 8), 520.0f, 38.0f);
-static ui::Spring g_caret_x(0.0f, 600.0f, 42.0f);
-static ui::Spring g_res_fade(0.0f, 320.0f, 30.0f);
-static ULONGLONG g_last_ms = 0;
+static ui::FluentTransition g_open_tr;
+static ui::Spring g_height = ui::Spring::critical((float)SPOT_INPUT_H, 26.0f);
+static ui::Spring g_sel_y = ui::Spring::follow((float)(SPOT_INPUT_H + 8));
+static ui::Spring g_caret_x = ui::Spring::critical(0.0f, 30.0f);
+static ui::Spring g_res_fade = ui::Spring::critical(0.0f, 26.0f);
+static UINT g_frame_ms = 8;
+static double g_last_t = 0.0;
+static int g_last_win_y = -99999, g_last_win_h = -1, g_last_alpha = -1;
 
 static void scan_dir(const std::wstring &dir, std::unordered_set<std::wstring> &seen, int depth) {
     if (depth > 4) return;
@@ -212,6 +260,60 @@ static void scan_dir(const std::wstring &dir, std::unordered_set<std::wstring> &
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
+static bool looks_like_aumid(const std::wstring &id) {
+    return id.find(L'!') != std::wstring::npos && id.find(L'_') != std::wstring::npos;
+}
+static void scan_uwp_apps(std::unordered_set<std::wstring> &seen) {
+    IShellItem *folder = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(L"shell:AppsFolder", nullptr, IID_PPV_ARGS(&folder))) || !folder) return;
+    IEnumShellItems *en = nullptr;
+    if (SUCCEEDED(folder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&en))) && en) {
+        IShellItem *child = nullptr;
+        while (en->Next(1, &child, nullptr) == S_OK && child) {
+            std::wstring aumid, title;
+            IShellItem2 *it2 = nullptr;
+            if (SUCCEEDED(child->QueryInterface(IID_PPV_ARGS(&it2))) && it2) {
+                LPWSTR id = nullptr;
+                if (SUCCEEDED(it2->GetString(PKEY_AppUserModel_ID, &id)) && id) { aumid = id; CoTaskMemFree(id); }
+                it2->Release();
+            }
+            LPWSTR disp = nullptr;
+            if (SUCCEEDED(child->GetDisplayName(SIGDN_NORMALDISPLAY, &disp)) && disp) { title = disp; CoTaskMemFree(disp); }
+            if (looks_like_aumid(aumid) && !title.empty()) {
+                std::wstring low = to_lower(title);
+                if (low.find(L"uninstall") == std::wstring::npos && low.find(L"desinstalar") == std::wstring::npos && seen.insert(low).second) {
+                    g_apps.push_back({ title, low, L"shell:AppsFolder\\" + aumid, false });
+                }
+            }
+            child->Release();
+        }
+        en->Release();
+    }
+    folder->Release();
+}
+static void refresh_running_flags() {
+    std::unordered_set<std::wstring> procs;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{ sizeof(pe) };
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                std::wstring n = to_lower(pe.szExeFile);
+                if (n.size() > 4 && n.substr(n.size() - 4) == L".exe") n.resize(n.size() - 4);
+                procs.insert(n);
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    for (auto &a : g_apps) {
+        a.running = procs.count(a.lower) > 0;
+        if (!a.running && a.lower.find(L' ') != std::wstring::npos) {
+            std::wstring compact;
+            for (wchar_t c : a.lower) if (!is_sep(c)) compact.push_back(c);
+            a.running = procs.count(compact) > 0;
+        }
+    }
+}
 static void index_apps() {
     if (!g_apps.empty()) return;
     std::unordered_set<std::wstring> seen;
@@ -220,23 +322,201 @@ static void index_apps() {
         scan_dir(std::wstring(buf) + L"\\Microsoft\\Windows\\Start Menu\\Programs", seen, 0);
     if (GetEnvironmentVariableW(L"ProgramData", buf, MAX_PATH) > 0)
         scan_dir(std::wstring(buf) + L"\\Microsoft\\Windows\\Start Menu\\Programs", seen, 0);
+    scan_uwp_apps(seen);
     std::sort(g_apps.begin(), g_apps.end(), [](const AppEntry &a, const AppEntry &b) { return a.lower < b.lower; });
 }
 
-static void refresh_results() {
+// ---------- Everything IPC file search (ported from fursonek/smooth everything.rs) ----------
+namespace ev_ipc {
+    static constexpr ULONG_PTR IS_DB_LOADED = 401;
+    static constexpr ULONG_PTR QUERY2W = 18;
+    static constexpr uint32_t FULL_PATH_AND_NAME = 4;
+    static constexpr uint32_t DATE_MODIFIED_DESCENDING = 14;
+    static constexpr DWORD TIMEOUT_MS = 220;
+
+    static thread_local bool t_got_reply = false;
+    static thread_local HWND t_expected_sender = nullptr;
+    static thread_local std::vector<uint8_t> t_reply;
+
+    static LRESULT CALLBACK reply_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_COPYDATA && lp != 0) {
+            const auto *cds = reinterpret_cast<const COPYDATASTRUCT *>(lp);
+            if (cds->dwData == (ULONG_PTR)(uint32_t)(uintptr_t)h && cds->lpData && cds->cbData <= 1024 * 1024 &&
+                (HWND)wp == t_expected_sender) {
+                const auto *b = reinterpret_cast<const uint8_t *>(cds->lpData);
+                t_reply.assign(b, b + cds->cbData);
+                t_got_reply = true;
+                return 1;
+            }
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+
+    static bool send_chk(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        DWORD_PTR res = 0;
+        return SendMessageTimeoutW(h, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, TIMEOUT_MS, &res) != 0 && res != 0;
+    }
+
+    static uint32_t rd_u32(const std::vector<uint8_t> &d, size_t at) {
+        uint32_t v = 0;
+        if (at + 4 <= d.size()) memcpy(&v, d.data() + at, 4);
+        return v;
+    }
+
+    struct Hit { std::wstring name, path, parent; bool folder = false; };
+
+    static std::vector<Hit> search(const std::wstring &query, size_t max_hits) {
+        std::vector<Hit> out;
+        if (max_hits == 0 || query.size() < 3) return out;
+        if (query.find_first_of(L"\\/?*") != std::wstring::npos) return out;
+
+        HWND server = FindWindowW(L"EVERYTHING_TASKBAR_NOTIFICATION", nullptr);
+        if (!server) server = FindWindowW(L"EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)", nullptr);
+        if (!server || !send_chk(server, WM_USER, IS_DB_LOADED, 0)) return out;
+
+        // Quote every word so Everything treats it literally.
+        std::wstring filter;
+        std::wstring cur;
+        for (wchar_t c : query) {
+            if (iswspace(c)) {
+                if (!cur.empty()) { if (!filter.empty()) filter += L' '; filter += L'"' + cur + L'"'; cur.clear(); }
+            } else if (c != L'"') {
+                cur.push_back(c);
+            }
+        }
+        if (!cur.empty()) { if (!filter.empty()) filter += L' '; filter += L'"' + cur + L'"'; }
+        if (filter.empty()) return out;
+        filter += L" !\"$Recycle.Bin\" !\"\\AppData\\Local\\Temp\\\" !\"\\node_modules\\\" !\"\\.git\\\"";
+
+        static bool reg = false;
+        HINSTANCE hi = GetModuleHandleW(nullptr);
+        if (!reg) {
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = reply_proc;
+            wc.hInstance = hi;
+            wc.lpszClassName = L"PlasmaEverythingReply";
+            RegisterClassW(&wc);
+            reg = true;
+        }
+        HWND h = CreateWindowExW(0, L"PlasmaEverythingReply", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hi, nullptr);
+        if (!h) return out;
+
+        uint32_t id = (uint32_t)(uintptr_t)h;
+        uint32_t hdr[7] = { id, id, 0, 0, (uint32_t)max_hits, FULL_PATH_AND_NAME, DATE_MODIFIED_DESCENDING };
+        std::vector<uint8_t> payload(sizeof(hdr) + (filter.size() + 1) * sizeof(wchar_t));
+        memcpy(payload.data(), hdr, sizeof(hdr));
+        memcpy(payload.data() + sizeof(hdr), filter.c_str(), (filter.size() + 1) * sizeof(wchar_t));
+
+        COPYDATASTRUCT cds{};
+        cds.dwData = QUERY2W;
+        cds.cbData = (DWORD)payload.size();
+        cds.lpData = payload.data();
+
+        t_got_reply = false;
+        t_expected_sender = server;
+        t_reply.clear();
+        if (send_chk(server, WM_COPYDATA, (WPARAM)h, (LPARAM)&cds)) {
+            ULONGLONG deadline = GetTickCount64() + TIMEOUT_MS;
+            while (!t_got_reply) {
+                MSG m{};
+                PeekMessageW(&m, h, 0, 0, PM_NOREMOVE);
+                if (t_got_reply) break;
+                ULONGLONG now = GetTickCount64();
+                if (now >= deadline) break;
+                DWORD wait = MsgWaitForMultipleObjectsEx(0, nullptr, (DWORD)(deadline - now), QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+                if (wait != WAIT_OBJECT_0) break;
+            }
+        }
+        DestroyWindow(h);
+        if (!t_got_reply || t_reply.size() < 20) return out;
+
+        uint32_t count = rd_u32(t_reply, 4);
+        if (count > max_hits || rd_u32(t_reply, 12) != FULL_PATH_AND_NAME) return out;
+        size_t table_end = 20 + (size_t)count * 8;
+        if (table_end > t_reply.size()) return out;
+
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t flags = rd_u32(t_reply, 20 + i * 8);
+            uint32_t off = rd_u32(t_reply, 20 + i * 8 + 4);
+            if (off < table_end || off + 4 > t_reply.size()) break;
+            uint32_t len = rd_u32(t_reply, off);
+            size_t bytes = ((size_t)len + 1) * 2;
+            if (off + 4 + bytes > t_reply.size()) break;
+            const auto *ws = reinterpret_cast<const wchar_t *>(t_reply.data() + off + 4);
+            if (ws[len] != L'\0') continue;
+            std::wstring path(ws, len);
+            if (path.size() < 3 || path[1] != L':') continue;
+            auto sl = path.rfind(L'\\');
+            if (sl == std::wstring::npos || sl + 1 >= path.size()) continue;
+            std::wstring name = path.substr(sl + 1);
+            std::wstring parent = path.substr(0, sl);
+            if (parent.size() > 38) parent = L"\u2026" + parent.substr(parent.size() - 37);
+            out.push_back({ std::move(name), std::move(path), std::move(parent), (flags & 1) != 0 });
+        }
+        return out;
+    }
+}
+
+// Async Everything worker so typing & animations NEVER hitch or drift out of sync.
+static std::mutex g_ev_mtx;
+static std::wstring g_ev_req_q;
+static std::atomic<uint64_t> g_ev_req_gen{0};
+static std::atomic<bool> g_ev_stop{false};
+static HANDLE g_ev_wake = nullptr;
+static std::vector<ev_ipc::Hit> g_ev_hits;
+static uint64_t g_ev_hits_gen = 0;
+
+static void ev_worker() {
+    uint64_t done = 0;
+    while (!g_ev_stop.load()) {
+        if (g_ev_wake) WaitForSingleObject(g_ev_wake, INFINITE);
+        if (g_ev_stop.load()) break;
+        uint64_t gen = g_ev_req_gen.load();
+        if (gen == 0 || gen == done) continue;
+        std::wstring q;
+        {
+            std::lock_guard<std::mutex> lk(g_ev_mtx);
+            q = g_ev_req_q;
+        }
+        auto hits = ev_ipc::search(q, 4);
+        if (g_ev_req_gen.load() == gen) {
+            std::lock_guard<std::mutex> lk(g_ev_mtx);
+            g_ev_hits = std::move(hits);
+            g_ev_hits_gen = gen;
+            done = gen;
+            if (g_hwnd) PostMessageW(g_hwnd, WM_USER + 43, (WPARAM)gen, 0);
+        }
+    }
+}
+
+static void refresh_results(bool merge_ev = false) {
     g_results.clear();
     std::wstring ql = to_lower(g_query);
     while (!ql.empty() && ql.front() == L' ') ql.erase(ql.begin());
     while (!ql.empty() && ql.back() == L' ') ql.pop_back();
-    if (ql.empty()) { g_selected = 0; g_hover_admin = -1; return; }
+    if (ql.empty()) {
+        g_ev_req_gen.fetch_add(1);
+        g_selected = 0; g_hover_admin = -1;
+        return;
+    }
 
     std::wstring cv;
-    if (eval_calc(g_query, cv)) {
-        g_results.push_back({ ItemKind::Calc, 0, g_query + L"  =  " + cv, L"Enter to copy", cv });
+    bool is_calc = eval_calc(g_query, cv);
+    if (is_calc) {
+        g_results.push_back({ ItemKind::Calc, 0, false, false, 0, g_query + L"  =  " + cv, L"Enter to copy", cv });
     }
     for (auto &sd : kSys) {
         for (auto *a : sd.aliases) if (word_prefix(a, ql)) {
-            g_results.push_back({ ItemKind::Sys, sd.code, sd.label, sd.desc, L"" }); break;
+            g_results.push_back({ ItemKind::Sys, sd.code, false, false, 0, sd.label, sd.desc, L"" }); break;
+        }
+    }
+    init_folders();
+    for (auto &fe : g_folders) {
+        bool m = word_prefix(to_lower(fe.label), ql);
+        if (!m) for (auto *a : fe.aliases) if (word_prefix(a, ql)) { m = true; break; }
+        if (m) {
+            g_results.push_back({ ItemKind::File, 0, false, true, 0, fe.label, L"Carpeta", fe.path });
+            if ((int)g_results.size() >= MAX_RESULTS) break;
         }
     }
     int sa = 0;
@@ -244,18 +524,38 @@ static void refresh_results() {
         bool m = word_prefix(to_lower(st.label), ql);
         if (!m) for (auto *a : st.aliases) if (word_prefix(a, ql)) { m = true; break; }
         if (m) {
-            g_results.push_back({ ItemKind::Uri, 0, st.label, st.desc, st.uri });
+            g_results.push_back({ ItemKind::Uri, 0, false, false, 0, st.label, st.desc, st.uri });
             if (++sa >= 3 || (int)g_results.size() >= MAX_RESULTS) break;
         }
     }
-    std::vector<std::pair<int, const AppEntry *>> scored;
-    for (auto &e : g_apps) { int sc = 0; if (score_app(e.lower, ql, sc)) scored.push_back({ sc, &e }); }
-    std::sort(scored.begin(), scored.end(), [](auto &a, auto &b) {
-        return a.first != b.first ? a.first > b.first : a.second->lower < b.second->lower;
+    struct ScoredApp { int score; uint64_t hl; const AppEntry *e; };
+    std::vector<ScoredApp> scored;
+    for (auto &e : g_apps) { int sc = 0; uint64_t hl = 0; if (score_app(e.lower, ql, sc, hl)) scored.push_back({ sc, hl, &e }); }
+    std::sort(scored.begin(), scored.end(), [](const ScoredApp &a, const ScoredApp &b) {
+        return a.score != b.score ? a.score > b.score : a.e->lower < b.e->lower;
     });
     for (auto &p : scored) {
         if ((int)g_results.size() >= MAX_RESULTS) break;
-        g_results.push_back({ ItemKind::App, 0, p.second->name, L"App", p.second->path });
+        g_results.push_back({ ItemKind::App, 0, p.e->running, false, p.hl, p.e->name, L"App", p.e->path });
+    }
+    // Non-blocking Everything file search (queue async; append hits when WM_USER+43 arrives).
+    if (!is_calc && ql.size() >= 3 && (int)g_results.size() < MAX_RESULTS) {
+        if (merge_ev) {
+            std::lock_guard<std::mutex> lk(g_ev_mtx);
+            if (g_ev_hits_gen == g_ev_req_gen.load()) {
+                for (auto &hit : g_ev_hits) {
+                    if ((int)g_results.size() >= MAX_RESULTS) break;
+                    g_results.push_back({ ItemKind::File, 0, false, hit.folder, 0, hit.name, hit.parent, hit.path });
+                }
+            }
+        } else {
+            {
+                std::lock_guard<std::mutex> lk(g_ev_mtx);
+                g_ev_req_q = ql;
+            }
+            g_ev_req_gen.fetch_add(1);
+            if (g_ev_wake) SetEvent(g_ev_wake);
+        }
     }
     if (g_selected >= (int)g_results.size()) g_selected = 0;
     g_hover_admin = -1;
@@ -285,8 +585,8 @@ static void copy_clip(const std::wstring &t) {
     CloseClipboard();
 }
 static void launch_item(const SpotItem &it, bool as_admin) {
-    if (it.kind == ItemKind::App) {
-        ShellExecuteW(nullptr, as_admin ? L"runas" : nullptr, it.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (it.kind == ItemKind::App || it.kind == ItemKind::File) {
+        ShellExecuteW(nullptr, (it.kind == ItemKind::App && as_admin) ? L"runas" : nullptr, it.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     } else if (it.kind == ItemKind::Calc) {
         copy_clip(it.target);
     } else if (it.kind == ItemKind::Uri) {
@@ -302,25 +602,29 @@ static void launch_item(const SpotItem &it, bool as_admin) {
 static void render_frame() {
     if (!g_visible) return;
     int h = std::max(SPOT_INPUT_H, (int)lroundf(g_height.value));
-    float op = std::clamp(g_open_p.value, 0.0f, 1.0f);
+    float op = std::clamp(g_open_tr.progress, 0.0f, 1.0f);
     float rf = std::clamp(g_res_fade.value, 0.0f, 1.0f);
-    int dy = (int)lroundf(-20.0f * (1.0f - op));
-    SetLayeredWindowAttributes(g_hwnd, 0, (BYTE)(op * 255.0f + 0.5f), LWA_ALPHA);
-    SetWindowPos(g_hwnd, nullptr, g_base_x, g_base_y + dy, SPOT_W, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    int dy = (int)lroundf(-14.0f * (1.0f - op));
+    int wy = g_base_y + dy;
+    BYTE alpha = (BYTE)std::clamp((int)lroundf(op * 255.0f), 0, 255);
+    if (alpha != g_last_alpha) { SetLayeredWindowAttributes(g_hwnd, 0, alpha, LWA_ALPHA); g_last_alpha = alpha; }
+    if (wy != g_last_win_y || h != g_last_win_h) {
+        SetWindowPos(g_hwnd, nullptr, g_base_x, wy, SPOT_W, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        g_last_win_y = wy; g_last_win_h = h;
+    }
 
     g_surf.resize(SPOT_W, h);
     if (!g_surf.begin()) return;
     g_surf.clear(0, 0, 0, 0);
 
-    // Raycast dark-first glass over real Windows 11 DWM Acrylic (unified ds tokens)
-    if (g_theme.dark) g_surf.fill_round(0, 0, (float)SPOT_W, (float)h, ui::ds::R_CARD, 17/255.f, 17/255.f, 20/255.f, ui::ds::GLASS_DARK);
-    else g_surf.fill_round(0, 0, (float)SPOT_W, (float)h, ui::ds::R_CARD, 248/255.f, 248/255.f, 250/255.f, ui::ds::GLASS_LIGHT);
+    // Smooth layered glass surface over real Windows 11 DWM Acrylic
+    g_surf.glass_panel(0, 0, (float)SPOT_W, (float)h, ui::ds::R_CARD, g_theme.dark);
 
     float fg = g_theme.fg(), sa = g_theme.sec_a();
     g_surf.icon_search(30.0f, SPOT_INPUT_H * 0.5f, 20.0f, fg, fg, fg, 0.65f);
     float tx = 56.0f, tw = SPOT_W - tx - 24.0f;
     if (g_query.empty()) {
-        g_surf.text_display(L"Search apps or calculate…", tx, 0, tw, SPOT_INPUT_H, 19.0f, 400, 0, fg, fg, fg, sa);
+        g_surf.text_display(L"Search apps or calculate\u2026", tx, 0, tw, SPOT_INPUT_H, 19.0f, 400, 0, fg, fg, fg, sa);
     } else {
         g_surf.text_display(g_query, tx, 0, tw, SPOT_INPUT_H, 19.0f, 400, 0, fg, fg, fg, 0.98f);
         float cx = tx + std::min(g_caret_x.value, tw - 2.0f) + 1.5f;
@@ -346,6 +650,10 @@ static void render_frame() {
             } else if (r.kind == ItemKind::Sys) {
                 float br = r.sys_code == 1 ? 0.84f : g_theme.ar, bg = r.sys_code == 1 ? 0.23f : g_theme.ag, bb = r.sys_code == 1 ? 0.29f : g_theme.ab;
                 g_surf.fill_round(22.0f, y + 10.0f, 24.0f, 24.0f, 6.0f, br, bg, bb, 0.24f * rf);
+                if (r.sys_code == 1) g_surf.icon_power(34.0f, y + 22.0f, 14.5f, br, bg, bb, rf);
+                else if (r.sys_code == 2) g_surf.icon_sleep(34.0f, y + 22.0f, 14.5f, br, bg, bb, rf);
+                else if (r.sys_code == 3) g_surf.icon_restart(34.0f, y + 22.0f, 14.5f, br, bg, bb, rf);
+                else g_surf.icon_lock(34.0f, y + 22.0f, 14.5f, br, bg, bb, rf);
                 g_surf.text(r.title, 56.0f, y, SPOT_W - 238.0f, SPOT_ROW_H - 2.0f, 14.5f, 500, 0, fg, fg, fg, rf);
                 g_surf.text(r.subtitle, SPOT_W - 190.0f, y, 168.0f, SPOT_ROW_H - 2.0f, 11.5f, 400, 2, fg, fg, fg, sa * rf);
             } else if (r.kind == ItemKind::Uri) {
@@ -353,42 +661,83 @@ static void render_frame() {
                 g_surf.icon_gear(34.0f, y + 22.0f, 15.0f, g_theme.ar, g_theme.ag, g_theme.ab, rf);
                 g_surf.text(r.title, 56.0f, y, SPOT_W - 248.0f, SPOT_ROW_H - 2.0f, 14.5f, 500, 0, fg, fg, fg, rf);
                 g_surf.text(r.subtitle, SPOT_W - 220.0f, y, 198.0f, SPOT_ROW_H - 2.0f, 11.5f, 400, 2, fg, fg, fg, sa * rf);
+            } else if (r.kind == ItemKind::File) {
+                if (!g_surf.draw_icon(r.target, 22.0f, y + 10.0f, 24.0f, rf)) {
+                    g_surf.icon_file(34.0f, y + 22.0f, 16.0f, r.is_folder,
+                        r.is_folder ? g_theme.ar : fg, r.is_folder ? g_theme.ag : fg, r.is_folder ? g_theme.ab : fg, 0.88f * rf);
+                }
+                g_surf.text(r.title, 56.0f, y, SPOT_W - 200.0f, SPOT_ROW_H - 2.0f, 14.0f, r.is_folder ? 600 : 500, 0, fg, fg, fg, rf);
+                // Smooth category chip pill for folders / files
+                std::wstring chip = r.is_folder ? L"Carpeta" : L"Archivo";
+                float cw = g_surf.measure(chip, 10.5f, 600) + 14.0f;
+                float cx = SPOT_W - 20.0f - cw;
+                g_surf.fill_round(cx, y + 12.0f, cw, 20.0f, 6.0f,
+                    r.is_folder ? g_theme.ar : fg, r.is_folder ? g_theme.ag : fg, r.is_folder ? g_theme.ab : fg,
+                    (r.is_folder ? 0.16f : 0.08f) * rf);
+                g_surf.text(chip, cx, y + 12.0f, cw, 20.0f, 10.5f, 600, 1,
+                    r.is_folder ? g_theme.ar : fg, r.is_folder ? g_theme.ag : fg, r.is_folder ? g_theme.ab : fg, 0.92f * rf);
             } else {
                 g_surf.draw_icon(r.target, 22.0f, y + 10.0f, 24.0f, rf);
+                if (r.running) {
+                    g_surf.fill_circle(34.0f, y + 37.5f, 2.0f, g_theme.ar, g_theme.ag, g_theme.ab, 0.95f * rf);
+                }
                 float bx = (float)(SPOT_W - ADMIN_BTN_RIGHT - ADMIN_BTN_W);
                 float by = y + (SPOT_ROW_H - 2.0f - ADMIN_BTN_H) * 0.5f;
                 bool hov = (g_hover_admin == i), sel = (g_selected == i);
-                float hw = sel ? 110.0f : 44.0f;
-                const wchar_t *hint = hov ? L"Run as admin" : (sel ? L"Admin" : L"App");
-                g_surf.text(r.title, 56.0f, y, bx - 10.0f - 56.0f - hw - 8.0f, SPOT_ROW_H - 2.0f, 14.5f, 500, 0, fg, fg, fg, rf);
-                g_surf.text(hint, bx - 10.0f - hw, y, hw, SPOT_ROW_H - 2.0f, 11.5f, 400, 2,
-                    hov ? g_theme.ar : fg, hov ? g_theme.ag : fg, hov ? g_theme.ab : fg, (hov ? 1.0f : sa) * rf);
-                float pa = hov ? 0.34f : (sel ? 0.14f : 0.06f);
-                g_surf.fill_round(bx, by, (float)ADMIN_BTN_W, (float)ADMIN_BTN_H, 6.0f,
-                    hov ? g_theme.ar : fg, hov ? g_theme.ag : fg, hov ? g_theme.ab : fg, pa * rf);
-                g_surf.icon_shield(bx + ADMIN_BTN_W * 0.5f, by + ADMIN_BTN_H * 0.5f, 15.0f,
-                    hov ? g_theme.ar : fg, hov ? g_theme.ag : fg, hov ? g_theme.ab : fg,
-                    (hov ? 1.0f : (sel ? 0.95f : 0.65f)) * rf);
+                bool is_uwp = (r.target.rfind(L"shell:", 0) == 0);
+                float hw = sel ? (is_uwp ? 60.0f : 110.0f) : 44.0f;
+                const wchar_t *hint = is_uwp ? L"App" : (hov ? L"Run as admin" : (sel ? L"Admin" : L"App"));
+                float title_w = (is_uwp ? (SPOT_W - 24.0f) : (bx - 10.0f)) - 56.0f - hw - 8.0f;
+                g_surf.text_highlight(r.title, r.hl_mask, 56.0f, y, title_w, SPOT_ROW_H - 2.0f, 14.5f, 500, 0,
+                    fg, fg, fg, rf, g_theme.ar, g_theme.ag, g_theme.ab, rf);
+                if (!is_uwp) {
+                    g_surf.text(hint, bx - 10.0f - hw, y, hw, SPOT_ROW_H - 2.0f, 11.5f, 400, 2,
+                        hov ? g_theme.ar : fg, hov ? g_theme.ag : fg, hov ? g_theme.ab : fg, (hov ? 1.0f : sa) * rf);
+                    float pa = hov ? 0.34f : (sel ? 0.14f : 0.06f);
+                    g_surf.fill_round(bx, by, (float)ADMIN_BTN_W, (float)ADMIN_BTN_H, 6.0f,
+                        hov ? g_theme.ar : fg, hov ? g_theme.ag : fg, hov ? g_theme.ab : fg, pa * rf);
+                    g_surf.icon_shield(bx + ADMIN_BTN_W * 0.5f, by + ADMIN_BTN_H * 0.5f, 15.0f,
+                        hov ? g_theme.ar : fg, hov ? g_theme.ag : fg, hov ? g_theme.ab : fg,
+                        (hov ? 1.0f : (sel ? 0.95f : 0.65f)) * rf);
+                } else if (r.kind == ItemKind::File) {
+                if (!g_surf.draw_icon(r.target, 22.0f, y + 10.0f, 24.0f, rf)) {
+                    g_surf.icon_file(34.0f, y + 22.0f, 16.0f, r.is_folder,
+                        r.is_folder ? g_theme.ar : fg, r.is_folder ? g_theme.ag : fg, r.is_folder ? g_theme.ab : fg, 0.88f * rf);
+                }
+                g_surf.text(r.title, 56.0f, y, SPOT_W - 200.0f, SPOT_ROW_H - 2.0f, 14.0f, r.is_folder ? 600 : 500, 0, fg, fg, fg, rf);
+                // Smooth category chip pill for folders / files
+                std::wstring chip = r.is_folder ? L"Carpeta" : L"Archivo";
+                float cw = g_surf.measure(chip, 10.5f, 600) + 14.0f;
+                float cx = SPOT_W - 20.0f - cw;
+                g_surf.fill_round(cx, y + 12.0f, cw, 20.0f, 6.0f,
+                    r.is_folder ? g_theme.ar : fg, r.is_folder ? g_theme.ag : fg, r.is_folder ? g_theme.ab : fg,
+                    (r.is_folder ? 0.16f : 0.08f) * rf);
+                g_surf.text(chip, cx, y + 12.0f, cw, 20.0f, 10.5f, 600, 1,
+                    r.is_folder ? g_theme.ar : fg, r.is_folder ? g_theme.ag : fg, r.is_folder ? g_theme.ab : fg, 0.92f * rf);
+            } else {
+                    g_surf.text(hint, SPOT_W - 24.0f - hw, y, hw, SPOT_ROW_H - 2.0f, 11.5f, 400, 2, fg, fg, fg, sa * rf);
+                }
             }
         }
     }
 
-    g_surf.stroke_round(0.5f, 0.5f, SPOT_W - 1.0f, h - 1.0f, ui::ds::R_CARD, ui::ds::BORDER_W, fg, fg, fg, g_theme.dark ? ui::ds::RIM_DARK : ui::ds::RIM_LIGHT);
+    g_surf.glass_rim(0, 0, (float)SPOT_W, (float)h, ui::ds::R_CARD, g_theme.dark);
     g_surf.end();
 }
 
 static void start_close() {
     if (!g_visible || g_closing) return;
     g_closing = true;
-    g_open_p.target = 0.0f;
-    g_last_ms = GetTickCount64();
-    SetTimer(g_hwnd, 1, 6, nullptr);
+    g_last_t = ui::now_sec();
+    g_open_tr.close(g_last_t);
+    SetTimer(g_hwnd, 1, g_frame_ms, nullptr);
 }
 static void toggle_open() {
     if (g_visible && !g_closing) { start_close(); return; }
-    if (ui::is_fullscreen_on(nullptr)) return;
     index_apps();
+    refresh_running_flags();
     g_theme.refresh();
+    g_frame_ms = ui::refresh_interval_ms();
     g_query.clear(); g_results.clear(); g_selected = 0; g_hover_admin = -1; g_has_sel = false;
     POINT pt; GetCursorPos(&pt);
     MONITORINFO mi{ sizeof(mi) };
@@ -396,21 +745,23 @@ static void toggle_open() {
     g_base_x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - SPOT_W) / 2;
     g_base_y = mi.rcWork.top + (int)((mi.rcWork.bottom - mi.rcWork.top) * 0.20f);
     ui::dark_frame(g_hwnd, g_theme.dark);
-    ui::apply_acrylic(g_hwnd, g_theme.dark, g_theme.dark ? 185 : 210);
+    ui::apply_acrylic(g_hwnd, g_theme.dark, 0);
     g_surf.open(&g_eng, g_hwnd, SPOT_W, SPOT_INPUT_H);
-    g_open_p.snap(0.0f); g_open_p.target = 1.0f;
+    double now = ui::now_sec();
+    g_open_tr.snap(0.0f); g_open_tr.open(now);
     g_height.snap((float)SPOT_INPUT_H);
     g_caret_x.snap(0.0f);
     g_res_fade.snap(0.0f);
     g_visible = true; g_closing = false;
+    g_last_alpha = 0; g_last_win_y = g_base_y - 14; g_last_win_h = SPOT_INPUT_H;
     SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
-    SetWindowPos(g_hwnd, HWND_TOPMOST, g_base_x, g_base_y - 20, SPOT_W, SPOT_INPUT_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_hwnd, HWND_TOPMOST, g_base_x, g_last_win_y, SPOT_W, SPOT_INPUT_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     SetForegroundWindow(g_hwnd);
     SetFocus(g_hwnd);
-    g_last_ms = GetTickCount64();
-    SetTimer(g_hwnd, 1, 6, nullptr);
+    g_last_t = now;
+    SetTimer(g_hwnd, 1, g_frame_ms, nullptr);
 }
-static void kick() { g_last_ms = GetTickCount64(); SetTimer(g_hwnd, 1, 6, nullptr); }
+static void kick() { g_last_t = ui::now_sec(); SetTimer(g_hwnd, 1, g_frame_ms, nullptr); }
 
 static void tap_noop() {
     INPUT inp[2] = {};
@@ -426,11 +777,11 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
             bool up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
             if (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN) {
                 if (down) {
-                    if (!g_win_down) { g_win_down = true; g_win_dirty = ui::is_fullscreen_on(nullptr); }
+                    if (!g_win_down) { g_win_down = true; g_win_dirty = false; }
                 } else if (up && g_win_down) {
                     g_win_down = false;
                     bool other = (GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState(VK_MENU) & 0x8000) || (GetAsyncKeyState(VK_SHIFT) & 0x8000);
-                    if (!g_win_dirty && !other && !ui::is_fullscreen_on(nullptr)) { tap_noop(); PostMessageW(g_hwnd, WM_USER + 42, 0, 0); }
+                    if (!g_win_dirty && !other) { tap_noop(); PostMessageW(g_hwnd, WM_USER + 42, 0, 0); }
                 }
             } else if (down && g_win_down) g_win_dirty = true;
         }
@@ -442,9 +793,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_USER + 42: toggle_open(); return 0;
+    case WM_USER + 43:
+        if (g_visible && !g_closing && (uint64_t)wp == g_ev_req_gen.load()) {
+            refresh_results(true);
+            kick();
+        }
+        return 0;
     case WM_TIMER: {
-        ULONGLONG now = GetTickCount64();
-        float dt = (now - g_last_ms) / 1000.0f; g_last_ms = now;
+        double now = ui::now_sec();
+        float dt = (float)(now - g_last_t); g_last_t = now;
         g_height.target = target_h();
         g_res_fade.target = g_results.empty() ? 0.0f : 1.0f;
         g_caret_x.target = g_query.empty() ? 0.0f : g_surf.measure_display(g_query, 19.0f, 400);
@@ -452,13 +809,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             float tsy = (float)(SPOT_INPUT_H + 8 + g_selected * SPOT_ROW_H);
             if (!g_has_sel) { g_sel_y.snap(tsy); g_has_sel = true; } else g_sel_y.target = tsy;
         } else g_has_sel = false;
-        bool m = g_open_p.step_norm(dt);
+        bool m = g_open_tr.step(now);
         m |= g_height.step(dt);
         m |= g_sel_y.step(dt);
         m |= g_caret_x.step(dt);
         m |= g_res_fade.step_norm(dt);
-        if (g_closing && !m && g_open_p.value <= 0.005f) {
+        if (g_closing && !m && g_open_tr.progress <= 0.004f) {
             g_visible = g_closing = false;
+            g_last_win_y = -99999; g_last_win_h = -1; g_last_alpha = -1;
             ShowWindow(hwnd, SW_HIDE);
             g_surf.close_rt();
             KillTimer(hwnd, 1);
@@ -492,7 +850,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int r = row_at(y), nh = -1; bool ch = false;
         if (r >= 0) {
             if (r != g_selected) { g_selected = r; ch = true; }
-            if (g_results[r].kind == ItemKind::App && hit_admin(x, y, r)) nh = r;
+            if (g_results[r].kind == ItemKind::App && g_results[r].target.rfind(L"shell:", 0) != 0 && hit_admin(x, y, r)) nh = r;
         }
         if (nh != g_hover_admin) { g_hover_admin = nh; ch = true; }
         if (ch) kick();
@@ -502,8 +860,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
         int r = row_at(y);
         if (r >= 0) {
-            bool admin = (g_results[r].kind == ItemKind::App && hit_admin(x, y, r)) ||
-                ((GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000));
+            bool is_uwp = (g_results[r].target.rfind(L"shell:", 0) == 0);
+            bool admin = !is_uwp && ((g_results[r].kind == ItemKind::App && hit_admin(x, y, r)) ||
+                ((GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000)));
             launch_item(g_results[r], admin); start_close();
         }
         return 0;
@@ -515,12 +874,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_selected = r; render_frame();
             HMENU m = CreatePopupMenu();
             AppendMenuW(m, MF_STRING, 1, L"Open");
-            if (g_results[r].kind == ItemKind::App) AppendMenuW(m, MF_STRING, 2, L"Run as administrator");
+            if (g_results[r].kind == ItemKind::App && g_results[r].target.rfind(L"shell:", 0) != 0)
+                AppendMenuW(m, MF_STRING, 2, L"Run as administrator");
+            else if (g_results[r].kind == ItemKind::File)
+                AppendMenuW(m, MF_STRING, 3, L"Open file location");
             POINT pt; GetCursorPos(&pt);
             int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
             DestroyMenu(m);
             if (cmd == 1) { launch_item(g_results[r], false); start_close(); }
             else if (cmd == 2) { launch_item(g_results[r], true); start_close(); }
+            else if (cmd == 3) {
+                std::wstring arg = L"/select,\"" + g_results[r].target + L"\"";
+                ShellExecuteW(nullptr, nullptr, L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+                start_close();
+            }
         }
         return 0;
     }
@@ -550,12 +917,20 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     ui::dark_frame(g_hwnd, g_theme.dark);
     ui::round_corners(g_hwnd, true);
     ui::disable_dwm_transitions(g_hwnd);
-    ui::apply_acrylic(g_hwnd, g_theme.dark, g_theme.dark ? 185 : 210);
+    ui::apply_acrylic(g_hwnd, g_theme.dark, 0);
     SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
 
+    g_open_tr.open_dur = 0.16;
+    g_open_tr.close_dur = 0.12;
+    g_ev_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::thread tev(ev_worker);
     g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, hook_proc, hi, 0);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    g_ev_stop.store(true);
+    if (g_ev_wake) SetEvent(g_ev_wake);
+    tev.join();
+    if (g_ev_wake) CloseHandle(g_ev_wake);
     if (g_hook) UnhookWindowsHookEx(g_hook);
     timeEndPeriod(1);
     return 0;

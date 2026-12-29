@@ -2,15 +2,23 @@
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <audiopolicy.h>
+#include <devicetopology.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <physicalmonitorenumerationapi.h>
 #include <highlevelmonitorconfigurationapi.h>
 
-static constexpr int VOL_W = 240;
+static constexpr int VOL_W = 248;
 static constexpr int VOL_COLLAPSED_H = 48;
 static constexpr int VOL_ROW_H = 34;
+static constexpr int DEV_ROW_H = 28;
 static constexpr int MAX_SESS = 5;
 static constexpr int MAX_MON = 4;
+static constexpr int MAX_DEVS = 5;
+static constexpr int OSD_H = 52;
+static constexpr int OSD_MIN_W = 180;
+static constexpr int OSD_MAX_W = 380;
 static constexpr ULONGLONG HIDE_MS = 1800;
+static constexpr ULONGLONG OSD_HIDE_MS = 1800;
 
 struct SessionItem {
     ISimpleAudioVolume *vol = nullptr;
@@ -24,21 +32,192 @@ struct MonitorItem {
     float ratio = 0.5f;
     std::wstring name;
 };
+struct AudioDevItem {
+    std::wstring id, name;
+    int kind = 0; // 0=speaker, 1=bluetooth, 2=usb/headset
+    bool is_default = false;
+    bool is_bt = false;
+    bool active = true; // false = paired unplugged BT headset
+    GUID container_id{};
+    bool has_container = false;
+};
+
+// Native Windows audio endpoint FormFactor & ContainerId keys + BT KSPROPERTY control (from fursonek/smooth).
+static const PROPERTYKEY kPkeyFormFactor = { { 0x1DA5D803, 0xD492, 0x4EDD, { 0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E } }, 0 };
+static const PROPERTYKEY kPkeyContainerId = { { 0x8C7ED206, 0x3F8A, 0x4827, { 0xB3, 0xAB, 0xAE, 0x9E, 0x1F, 0xAE, 0xFC, 0x6C } }, 2 };
+static const GUID kKsPropSetBtAudio = { 0x7FA06C40, 0xB8F6, 0x4C7E, { 0x85, 0x56, 0xE8, 0xC3, 0x3A, 0x12, 0xE5, 0x4D } };
+static constexpr ULONG kBtReconnect = 0;  // KSPROPERTY_ONESHOT_RECONNECT
+static constexpr ULONG kBtDisconnect = 1; // KSPROPERTY_ONESHOT_DISCONNECT
+
+struct BtKsProp { GUID Set; ULONG Id; ULONG Flags; };
+MIDL_INTERFACE("28F54685-06FD-11D2-B27A-00A0C9223196")
+IKsControlMini : public IUnknown {
+public:
+    virtual HRESULT STDMETHODCALLTYPE KsProperty(BtKsProp *Property, ULONG PropertyLength, PVOID PropertyData, ULONG DataLength, ULONG *BytesReturned) = 0;
+    virtual HRESULT STDMETHODCALLTYPE KsMethod(void *Method, ULONG MethodLength, PVOID MethodData, ULONG DataLength, ULONG *BytesReturned) = 0;
+    virtual HRESULT STDMETHODCALLTYPE KsEvent(void *Event, ULONG EventLength, PVOID EventData, ULONG DataLength, ULONG *BytesReturned) = 0;
+};
+
+static bool bt_headset_toggle(const GUID &container, bool connect) {
+    IMMDeviceEnumerator *en = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) return false;
+    bool any = false;
+    IMMDeviceCollection *coll = nullptr;
+    if (SUCCEEDED(en->EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE | DEVICE_STATE_UNPLUGGED, &coll)) && coll) {
+        UINT cnt = 0; coll->GetCount(&cnt);
+        for (UINT i = 0; i < cnt; ++i) {
+            IMMDevice *d = nullptr;
+            if (FAILED(coll->Item(i, &d)) || !d) continue;
+            IPropertyStore *ps = nullptr;
+            GUID cid{};
+            bool match = false;
+            if (SUCCEEDED(d->OpenPropertyStore(STGM_READ, &ps)) && ps) {
+                PROPVARIANT pv; PropVariantInit(&pv);
+                if (SUCCEEDED(ps->GetValue(kPkeyContainerId, &pv)) && pv.vt == VT_CLSID && pv.puuid) {
+                    cid = *pv.puuid;
+                    match = IsEqualGUID(cid, container) != FALSE;
+                }
+                PropVariantClear(&pv);
+                ps->Release();
+            }
+            if (match) {
+                IDeviceTopology *topo = nullptr;
+                if (SUCCEEDED(d->Activate(__uuidof(IDeviceTopology), CLSCTX_ALL, nullptr, (void **)&topo)) && topo) {
+                    IConnector *conn = nullptr;
+                    if (SUCCEEDED(topo->GetConnector(0, &conn)) && conn) {
+                        LPWSTR drv_id = nullptr;
+                        if (SUCCEEDED(conn->GetDeviceIdConnectedTo(&drv_id)) && drv_id) {
+                            IMMDevice *drv = nullptr;
+                            if (SUCCEEDED(en->GetDevice(drv_id, &drv)) && drv) {
+                                IKsControlMini *ks = nullptr;
+                                if (SUCCEEDED(drv->Activate(__uuidof(IKsControlMini), CLSCTX_ALL, nullptr, (void **)&ks)) && ks) {
+                                    BtKsProp prop = { kKsPropSetBtAudio, connect ? kBtReconnect : kBtDisconnect, 0x00000001 /* KSPROPERTY_TYPE_GET */ };
+                                    ULONG ret = 0;
+                                    if (SUCCEEDED(ks->KsProperty(&prop, sizeof(prop), nullptr, 0, &ret))) any = true;
+                                    ks->Release();
+                                }
+                                drv->Release();
+                            }
+                            CoTaskMemFree(drv_id);
+                        }
+                        conn->Release();
+                    }
+                    topo->Release();
+                }
+            }
+            d->Release();
+        }
+        coll->Release();
+    }
+    en->Release();
+    return any;
+}
+
+// Undocumented IPolicyConfig / IPolicyConfigVista COM vtables (ported from Switchblade's audio_media_win.c).
+// Windows 7-10 expose IPolicyConfig; Windows 11 answers IPolicyConfigVista (one fewer vtable slot).
+static const CLSID kClsidPolicyConfig = { 0x870AF99C, 0x171D, 0x4F9E, { 0xAF, 0x0D, 0xE6, 0x3D, 0xF4, 0x0C, 0x2B, 0xC9 } };
+static const IID kIidPolicyConfig = { 0xF8679F50, 0x525A, 0x4293, { 0x8B, 0x1A, 0xB9, 0xEC, 0xCB, 0x56, 0xD4, 0x3C } };
+static const CLSID kClsidPolicyConfigVista = { 0x294935CE, 0xF637, 0x4E7C, { 0xA4, 0x1B, 0xAB, 0x25, 0x54, 0x60, 0xB8, 0x62 } };
+static const IID kIidPolicyConfigVista = { 0x568B9108, 0x44BF, 0x40B4, { 0x90, 0x06, 0x86, 0xAF, 0xE5, 0xB5, 0xA6, 0x20 } };
+
+struct PolicyModernVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *, const IID *, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(void *);
+    ULONG (STDMETHODCALLTYPE *Release)(void *);
+    void *pad[10];
+    HRESULT (STDMETHODCALLTYPE *SetDefaultEndpoint)(void *, LPCWSTR device_id, int role);
+    void *set_visibility;
+};
+struct PolicyVistaVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *, const IID *, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(void *);
+    ULONG (STDMETHODCALLTYPE *Release)(void *);
+    void *pad[9]; // No ResetDeviceFormat slot on IPolicyConfigVista
+    HRESULT (STDMETHODCALLTYPE *SetDefaultEndpoint)(void *, LPCWSTR device_id, int role);
+    void *set_visibility;
+};
+struct PolicyObj { const void *vtbl; };
+
+static bool set_default_audio_device(const std::wstring &dev_id) {
+    if (dev_id.empty()) return false;
+    PolicyObj *p = nullptr;
+    if (SUCCEEDED(CoCreateInstance(kClsidPolicyConfig, nullptr, CLSCTX_ALL, kIidPolicyConfig, (void **)&p)) && p) {
+        auto *v = (const PolicyModernVtbl *)p->vtbl;
+        HRESULT hr = v->SetDefaultEndpoint(p, dev_id.c_str(), 0);
+        v->SetDefaultEndpoint(p, dev_id.c_str(), 1);
+        v->SetDefaultEndpoint(p, dev_id.c_str(), 2);
+        v->Release(p);
+        return SUCCEEDED(hr);
+    }
+    if (SUCCEEDED(CoCreateInstance(kClsidPolicyConfigVista, nullptr, CLSCTX_ALL, kIidPolicyConfigVista, (void **)&p)) && p) {
+        auto *v = (const PolicyVistaVtbl *)p->vtbl;
+        HRESULT hr = v->SetDefaultEndpoint(p, dev_id.c_str(), 0);
+        v->SetDefaultEndpoint(p, dev_id.c_str(), 1);
+        v->SetDefaultEndpoint(p, dev_id.c_str(), 2);
+        v->Release(p);
+        return SUCCEEDED(hr);
+    }
+    return false;
+}
 
 static ui::D2DEngine g_eng;
 static ui::Surface g_surf;
+static ui::Surface g_osd_surf;
 static ui::Theme g_theme;
 static HWND g_hwnd = nullptr;
+static HWND g_osd_hwnd = nullptr;
 static HHOOK g_hook = nullptr;
+static IMMDeviceEnumerator *g_enum = nullptr;
 static IAudioEndpointVolume *g_ep = nullptr;
 static std::vector<SessionItem> g_sessions;
 static std::vector<MonitorItem> g_monitors;
+static std::vector<AudioDevItem> g_devices;
+static std::wstring g_last_default_dev_id;
 static float g_master = 0.5f;
 static bool g_muted = false, g_visible = false, g_closing = false, g_expanded = false;
-static bool g_drag_master = false;
-static int g_drag_sess = -1, g_drag_mon = -1, g_hover_row = -1, g_hover_mon = -1;
+static bool g_drag_master = false, g_hover_master = false;
+static int g_drag_sess = -1, g_drag_mon = -1, g_hover_row = -1, g_hover_mon = -1, g_hover_dev = -1;
 static int g_base_x = 0, g_bottom_y = 0;
-static ULONGLONG g_last_ms = 0, g_last_input_ms = 0, g_last_self_ms = 0;
+static int g_last_win_y = -99999, g_last_win_h = -1, g_last_alpha = -1;
+static UINT g_frame_ms = 8;
+static double g_last_t = 0.0;
+static ULONGLONG g_last_input_ms = 0, g_last_self_ms = 0, g_last_self_dev_ms = 0;
+
+// OSD toast state (lock keys & audio output switch)
+enum class OsdKind { Lock, Device };
+static OsdKind g_osd_kind = OsdKind::Lock;
+static std::wstring g_osd_text;
+static int g_osd_dev_kind = 0;
+static bool g_osd_lock_on = false;
+static bool g_osd_visible = false, g_osd_closing = false;
+static int g_osd_w = OSD_MIN_W, g_osd_base_x = 0, g_osd_base_y = 0;
+static int g_osd_last_y = -99999, g_osd_last_alpha = -1;
+static double g_osd_last_t = 0.0;
+static ULONGLONG g_osd_show_ms = 0;
+static UINT g_pending_lock_vk = 0;
+static ui::FluentTransition g_osd_tr;
+static ui::Spring g_osd_bar = ui::Spring::bounce(0.0f);
+
+struct DevNotify : IMMNotificationClient {
+    LONG refs = 1;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (riid == IID_IUnknown || riid == __uuidof(IMMNotificationClient)) { *ppv = this; AddRef(); return S_OK; }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+    ULONG STDMETHODCALLTYPE Release() override { return InterlockedDecrement(&refs); }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == eRender && (role == eMultimedia || role == eConsole) && g_hwnd) {
+            PostMessageW(g_hwnd, WM_USER + 44, 0, 0);
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+};
+static DevNotify g_dev_cb;
 
 struct VolCallback : IAudioEndpointVolumeCallback {
     LONG refs = 1;
@@ -58,11 +237,14 @@ struct VolCallback : IAudioEndpointVolumeCallback {
 };
 static VolCallback g_vol_cb;
 
-static ui::Spring g_open_p(0.0f, 360.0f, 30.0f);
-static ui::Spring g_height((float)VOL_COLLAPSED_H, 320.0f, 28.0f);
-static ui::Spring g_chev(0.0f, 420.0f, 34.0f);
-static ui::Spring g_expand_fade(0.0f, 300.0f, 28.0f);
-static ui::Spring g_master_vis(0.5f, 460.0f, 38.0f);
+// Smooth motion springs (ported from fursonek/smooth crates/motion/src/lib.rs)
+static ui::FluentTransition g_open_tr;
+static ui::Spring g_height = ui::Spring::emerge((float)VOL_COLLAPSED_H);
+static ui::Spring g_chev = ui::Spring::follow(0.0f);
+static ui::Spring g_expand_fade = ui::Spring::follow(0.0f);
+static ui::Spring g_master_vis = ui::Spring::follow(0.5f);
+static ui::Spring g_thumb_r = ui::Spring::feedback(4.5f);
+static ui::Spring g_mute_mix = ui::Spring::follow(0.0f);
 
 static void read_master() {
     if (!g_ep) return;
@@ -70,6 +252,104 @@ static void read_master() {
     g_ep->GetMasterVolumeLevelScalar(&v);
     g_ep->GetMute(&m);
     g_master = v; g_muted = (m != FALSE);
+}
+static void rebind_master_endpoint() {
+    if (g_ep) { g_ep->UnregisterControlChangeNotify(&g_vol_cb); g_ep->Release(); g_ep = nullptr; }
+    IMMDeviceEnumerator *en = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en) {
+        IMMDevice *dev = nullptr;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eMultimedia, &dev)) && dev) {
+            dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void **)&g_ep);
+            dev->Release();
+        }
+        en->Release();
+    }
+    if (g_ep) g_ep->RegisterControlChangeNotify(&g_vol_cb);
+    read_master();
+}
+static bool read_device_info(IMMDevice *dev, AudioDevItem &it) {
+    if (!dev) return false;
+    LPWSTR wid = nullptr;
+    if (FAILED(dev->GetId(&wid)) || !wid) return false;
+    it.id = wid;
+    CoTaskMemFree(wid);
+    DWORD st = 0;
+    it.active = SUCCEEDED(dev->GetState(&st)) && (st == DEVICE_STATE_ACTIVE);
+    IPropertyStore *ps = nullptr;
+    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps)) && ps) {
+        PROPVARIANT pv; PropVariantInit(&pv);
+        if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal)
+            it.name = pv.pwszVal;
+        PropVariantClear(&pv);
+        PropVariantInit(&pv);
+        std::wstring enu;
+        if (SUCCEEDED(ps->GetValue(PKEY_Device_EnumeratorName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal)
+            enu = pv.pwszVal;
+        PropVariantClear(&pv);
+        // Exact native FormFactor detection (3=Headphones, 5=Headset) from fursonek/smooth
+        DWORD ff = 0; bool have_ff = false;
+        PropVariantInit(&pv);
+        if (SUCCEEDED(ps->GetValue(kPkeyFormFactor, &pv)) && (pv.vt == VT_UI4 || pv.vt == VT_I4)) {
+            ff = pv.ulVal; have_ff = true;
+        }
+        PropVariantClear(&pv);
+        PropVariantInit(&pv);
+        if (SUCCEEDED(ps->GetValue(kPkeyContainerId, &pv)) && pv.vt == VT_CLSID && pv.puuid) {
+            it.container_id = *pv.puuid; it.has_container = true;
+        }
+        PropVariantClear(&pv);
+        ps->Release();
+        auto low = [](std::wstring s) { for (auto &c : s) c = (wchar_t)towlower(c); return s; };
+        std::wstring el = low(enu), nl = low(it.name);
+        it.is_bt = (el.find(L"bth") != std::wstring::npos || nl.find(L"bluetooth") != std::wstring::npos ||
+                    nl.find(L"airpods") != std::wstring::npos || nl.find(L"buds") != std::wstring::npos);
+        if (have_ff && (ff == 3 || ff == 5)) it.kind = 2; // Headphones / Headset
+        else if (it.is_bt) it.kind = 1;
+        else if (nl.find(L"headphone") != std::wstring::npos || nl.find(L"headset") != std::wstring::npos ||
+                 nl.find(L"auricular") != std::wstring::npos) it.kind = 2;
+        else it.kind = 0;
+    }
+    return !it.name.empty();
+}
+static bool get_default_device_info(AudioDevItem &out) {
+    out = {};
+    if (!g_enum) return false;
+    IMMDevice *dd = nullptr;
+    HRESULT hr = g_enum->GetDefaultAudioEndpoint(eRender, eMultimedia, &dd);
+    if (FAILED(hr) || !dd) hr = g_enum->GetDefaultAudioEndpoint(eRender, eConsole, &dd);
+    if (FAILED(hr) || !dd) return false;
+    bool ok = read_device_info(dd, out);
+    out.is_default = ok;
+    dd->Release();
+    return ok;
+}
+static void refresh_devices() {
+    g_devices.clear();
+    IMMDeviceEnumerator *en = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) return;
+    std::wstring def_id;
+    IMMDevice *dd = nullptr;
+    if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eMultimedia, &dd)) && dd) {
+        LPWSTR wid = nullptr;
+        if (SUCCEEDED(dd->GetId(&wid)) && wid) { def_id = wid; CoTaskMemFree(wid); }
+        dd->Release();
+    }
+    IMMDeviceCollection *coll = nullptr;
+    if (SUCCEEDED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE | DEVICE_STATE_UNPLUGGED, &coll)) && coll) {
+        UINT cnt = 0; coll->GetCount(&cnt);
+        for (UINT i = 0; i < cnt && (int)g_devices.size() < MAX_DEVS; ++i) {
+            IMMDevice *dev = nullptr;
+            if (FAILED(coll->Item(i, &dev)) || !dev) continue;
+            AudioDevItem it;
+            if (read_device_info(dev, it) && (it.active || (it.is_bt && it.has_container))) {
+                it.is_default = it.active && (it.id == def_id);
+                g_devices.push_back(std::move(it));
+            }
+            dev->Release();
+        }
+        coll->Release();
+    }
+    en->Release();
 }
 static void clear_sessions() {
     for (auto &s : g_sessions) if (s.vol) s.vol->Release();
@@ -191,50 +471,85 @@ static void refresh_monitors() {
     EnumDisplayMonitors(nullptr, nullptr, mon_cb, 0);
 }
 
+static int devices_base_y() {
+    int base = g_sessions.empty() ? 100 : 88 + (int)g_sessions.size() * VOL_ROW_H;
+    if (!g_monitors.empty()) base += 32 + (int)g_monitors.size() * VOL_ROW_H + 6;
+    return base;
+}
+
 static float target_h() {
     if (!g_expanded) return (float)VOL_COLLAPSED_H;
-    int sc = (int)g_sessions.size(), mc = (int)g_monitors.size();
+    int sc = (int)g_sessions.size(), mc = (int)g_monitors.size(), dc = (int)g_devices.size();
     int h = sc > 0 ? 84 + sc * VOL_ROW_H + 4 : 100;
     if (mc > 0) h += 32 + mc * VOL_ROW_H + 6;
+    if (dc > 1) h += 30 + dc * DEV_ROW_H + 6;
     return (float)h;
 }
-static void draw_thumb(float cx, float cy, float a) {
+static void draw_thumb(float cx, float cy, float inner_r, float a, bool muted = false) {
     float o = g_theme.dark ? 0.27f : 1.0f, rng = g_theme.dark ? 1.0f : 0.0f;
     g_surf.fill_circle(cx, cy, 8.0f, o, o, o, a);
     g_surf.stroke_circle(cx, cy, 8.0f, 1.0f, rng, rng, rng, 0.14f * a);
-    g_surf.fill_circle(cx, cy, 4.5f, g_theme.ar, g_theme.ag, g_theme.ab, a);
+    float mm = muted ? 1.0f : 0.0f;
+    float gray = g_theme.dark ? 0.62f : 0.48f;
+    float ar = g_theme.ar * (1.0f - mm) + gray * mm;
+    float ag = g_theme.ag * (1.0f - mm) + gray * mm;
+    float ab = g_theme.ab * (1.0f - mm) + gray * mm;
+    g_surf.fill_circle(cx, cy, inner_r, ar, ag, ab, a);
 }
 
 static void render_frame() {
     if (!g_visible) return;
     int h = std::max(VOL_COLLAPSED_H, (int)lroundf(g_height.value));
-    float op = std::clamp(g_open_p.value, 0.0f, 1.0f);
+    float op = std::clamp(g_open_tr.progress, 0.0f, 1.0f);
     float ef = std::clamp(g_expand_fade.value, 0.0f, 1.0f);
     float mv = std::clamp(g_master_vis.value, 0.0f, 1.0f);
-    int dy = (int)lroundf(28.0f * (1.0f - op));
-    SetLayeredWindowAttributes(g_hwnd, 0, (BYTE)(op * 255.0f + 0.5f), LWA_ALPHA);
-    SetWindowPos(g_hwnd, nullptr, g_base_x, g_bottom_y - h + dy, VOL_W, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    float mm = std::clamp(g_mute_mix.value, 0.0f, 1.0f);
+    // Subtle 14px Windows 11 native slide-up; skip redundant SetWindowPos/alpha calls!
+    int dy = (int)lroundf(14.0f * (1.0f - op));
+    int wy = g_bottom_y - h + dy;
+    BYTE alpha = (BYTE)std::clamp((int)lroundf(op * 255.0f), 0, 255);
+    if (alpha != g_last_alpha) {
+        SetLayeredWindowAttributes(g_hwnd, 0, alpha, LWA_ALPHA);
+        g_last_alpha = alpha;
+    }
+    if (wy != g_last_win_y || h != g_last_win_h) {
+        SetWindowPos(g_hwnd, nullptr, g_base_x, wy, VOL_W, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        g_last_win_y = wy;
+        g_last_win_h = h;
+    }
 
     g_surf.resize(VOL_W, h);
     if (!g_surf.begin()) return;
     g_surf.clear(0, 0, 0, 0);
 
-    if (g_theme.dark) g_surf.fill_round(0, 0, (float)VOL_W, (float)h, ui::ds::R_CARD, 18/255.f, 18/255.f, 20/255.f, ui::ds::GLASS_DARK);
-    else g_surf.fill_round(0, 0, (float)VOL_W, (float)h, ui::ds::R_CARD, 248/255.f, 248/255.f, 250/255.f, ui::ds::GLASS_LIGHT);
+    g_surf.glass_panel(0, 0, (float)VOL_W, (float)h, ui::ds::R_CARD, g_theme.dark);
 
     float fg = g_theme.fg();
-    // Compact master row (strict 4px grid, aligned left edge x = 48 for ALL sliders!)
-    g_surf.icon_speaker(22.0f, 24.0f, 17.0f, mv, g_muted, fg, fg, fg, 0.96f);
-    float tx = 48.0f, tw = (float)(VOL_W - 126);
-    g_surf.fill_round(tx, 22.0f, tw, 4.0f, 2.0f, fg, fg, fg, ui::ds::TRACK_A);
-    g_surf.fill_round(tx, 22.0f, tw * mv, 4.0f, 2.0f, g_theme.ar, g_theme.ag, g_theme.ab, 1.0f);
-    draw_thumb(tx + tw * mv, 24.0f, 1.0f);
-    wchar_t pct[16]; swprintf_s(pct, L"%d", (int)lroundf(g_master * 100.0f));
-    g_surf.text_tabular(pct, (float)(VOL_W - 68), 8.0f, 32.0f, 32.0f, 13.5f, 500, 1, fg, fg, fg, 0.96f);
+    float gray = g_theme.dark ? 0.58f : 0.45f;
+    float ar = g_theme.ar * (1.0f - mm) + gray * mm;
+    float ag = g_theme.ag * (1.0f - mm) + gray * mm;
+    float ab = g_theme.ab * (1.0f - mm) + gray * mm;
 
-    g_surf.icon_chevron(VOL_W - 20.0f, 24.0f, 10.5f, g_chev.value * 180.0f, fg, fg, fg, 0.88f);
+    // Master row — Liquid Fill Meter (user selection: block-meter!)
+    // Clipped strictly to [0, fill_w] so left corners follow R_CARD (8px) and right edge is razor-straight.
+    float fill_w = std::clamp((float)VOL_W * mv, 0.0f, (float)VOL_W);
+    if (fill_w > 1.0f && g_surf.rt) {
+        g_surf.rt->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, fill_w, (float)VOL_COLLAPSED_H), D2D1_ANTIALIAS_MODE_ALIASED);
+        g_surf.fill_round(0, 0, (float)VOL_W, (float)VOL_COLLAPSED_H, ui::ds::R_CARD, ar, ag, ab, g_theme.dark ? 0.34f : 0.24f);
+        g_surf.rt->PopAxisAlignedClip();
+    }
+    g_surf.icon_speaker(24.0f, 24.0f, 17.0f, mv, g_muted, fg, fg, fg, g_muted ? 0.62f : 0.96f);
+    std::wstring mlbl = L"Volume";
+    for (auto &d : g_devices) if (d.is_default) {
+        mlbl = (d.kind == 2) ? L"Headphones" : (d.kind == 1 ? L"Bluetooth" : L"Speakers");
+        break;
+    }
+    g_surf.text(mlbl, 44.0f, 8.0f, 118.0f, 32.0f, 13.0f, 600, 0, fg, fg, fg, g_muted ? 0.58f : 0.96f);
+    wchar_t pct[16]; swprintf_s(pct, L"%d%%", (int)lroundf(g_master * 100.0f));
+    g_surf.text_tabular(pct, (float)(VOL_W - 82), 8.0f, 44.0f, 32.0f, 14.0f, 700, 2, fg, fg, fg, g_muted ? 0.55f : 0.98f);
+    g_surf.icon_chevron(VOL_W - 20.0f, 24.0f, 10.5f, g_chev.value * 180.0f, fg, fg, fg, 0.86f);
 
-    // Mixer + brightness (compact spacing, real monitor names!)
+    // Mixer + brightness + output devices
     if (ef > 0.02f && h > 54) {
         g_surf.line(ui::ds::SP_MD, 50.0f, VOL_W - ui::ds::SP_MD, 50.0f, ui::ds::BORDER_W, fg, fg, fg, ui::ds::DIVIDER_A * ef);
         if (h > 64) {
@@ -249,8 +564,8 @@ static void render_frame() {
             if (g_hover_row == i) g_surf.fill_round(ui::ds::SP_SM, ry + 1.0f, VOL_W - 16.0f, 32.0f, ui::ds::R_ITEM, fg, fg, fg, (g_theme.dark ? ui::ds::HOVER_DARK : ui::ds::HOVER_LIGHT) * ef);
             g_surf.draw_icon(s.exe, 13.0f, ry + 7.0f, 20.0f, (s.muted ? 0.45f : 1.0f) * ef);
             g_surf.fill_round(stx, ry + 15.0f, stw, 4.0f, 2.0f, fg, fg, fg, ui::ds::TRACK_A * ef);
-            g_surf.fill_round(stx, ry + 15.0f, stw * s.level, 4.0f, 2.0f, g_theme.ar, g_theme.ag, g_theme.ab, ef);
-            draw_thumb(stx + stw * s.level, ry + 17.0f, ef);
+            g_surf.fill_round(stx, ry + 15.0f, stw * s.level, 4.0f, 2.0f, s.muted ? gray : g_theme.ar, s.muted ? gray : g_theme.ag, s.muted ? gray : g_theme.ab, ef);
+            draw_thumb(stx + stw * s.level, ry + 17.0f, g_drag_sess == i ? 3.8f : (g_hover_row == i ? 5.2f : 4.5f), ef, s.muted);
             wchar_t sp[16]; swprintf_s(sp, L"%d", (int)lroundf(s.level * 100.0f));
             g_surf.text_tabular(sp, (float)(VOL_W - 44), ry + 7.0f, 32.0f, 20.0f, 11.5f, 400, 1, fg, fg, fg, 0.85f * ef);
         }
@@ -267,14 +582,41 @@ static void render_frame() {
                 g_surf.icon_sun(23.0f, ry + 17.0f, 16.0f, fg, fg, fg, 0.88f * ef);
                 g_surf.fill_round(stx, ry + 15.0f, stw, 4.0f, 2.0f, fg, fg, fg, ui::ds::TRACK_A * ef);
                 g_surf.fill_round(stx, ry + 15.0f, stw * m.ratio, 4.0f, 2.0f, g_theme.ar, g_theme.ag, g_theme.ab, ef);
-                draw_thumb(stx + stw * m.ratio, ry + 17.0f, ef);
+                draw_thumb(stx + stw * m.ratio, ry + 17.0f, g_drag_mon == i ? 3.8f : (g_hover_mon == i ? 5.2f : 4.5f), ef, false);
                 wchar_t mp[16]; swprintf_s(mp, L"%d", (int)lroundf(m.ratio * 100.0f));
                 g_surf.text_tabular(mp, (float)(VOL_W - 44), ry + 7.0f, 32.0f, 20.0f, 11.5f, 400, 1, fg, fg, fg, 0.85f * ef);
             }
         }
+        int dbase = devices_base_y();
+        if (g_devices.size() > 1 && dbase < h - 8) {
+            g_surf.line(ui::ds::SP_MD, (float)dbase, VOL_W - ui::ds::SP_MD, (float)dbase, ui::ds::BORDER_W, fg, fg, fg, ui::ds::DIVIDER_A * ef);
+            g_surf.text(L"Output Device", ui::ds::SP_LG, (float)(dbase + 5), VOL_W - 32.0f, 20.0f, 12.5f, 600, 0, fg, fg, fg, ef);
+            for (int i = 0; i < (int)g_devices.size(); ++i) {
+                float ry = (float)(dbase + 28 + i * DEV_ROW_H); if (ry > h - 6) break;
+                auto &d = g_devices[i];
+                bool hov = (g_hover_dev == i);
+                if (hov || d.is_default) {
+                    float a = hov ? (g_theme.dark ? ui::ds::HOVER_DARK : ui::ds::HOVER_LIGHT) : (g_theme.dark ? 0.05f : 0.03f);
+                    g_surf.fill_round(ui::ds::SP_SM, ry + 1.0f, VOL_W - 16.0f, DEV_ROW_H - 2.0f, ui::ds::R_ITEM,
+                        d.is_default ? g_theme.ar : fg, d.is_default ? g_theme.ag : fg, d.is_default ? g_theme.ab : fg, (d.is_default ? 0.14f : a) * ef);
+                }
+                g_surf.icon_output_device(23.0f, ry + DEV_ROW_H * 0.5f, 14.0f, d.kind,
+                    d.is_default ? g_theme.ar : fg, d.is_default ? g_theme.ag : fg, d.is_default ? g_theme.ab : fg, (d.is_default ? 1.0f : (d.active ? 0.80f : 0.42f)) * ef);
+                g_surf.text(d.name, 40.0f, ry, VOL_W - (d.is_bt ? 86.0f : 72.0f), (float)DEV_ROW_H, 12.0f, d.is_default ? 600 : 400, 0,
+                    fg, fg, fg, (d.is_default ? 0.98f : (d.active ? 0.82f : 0.48f)) * ef);
+                if (d.is_bt && d.has_container) {
+                    float bx = d.is_default ? (VOL_W - 44.0f) : (VOL_W - 22.0f);
+                    g_surf.icon_link(bx, ry + DEV_ROW_H * 0.5f, 11.5f, d.active,
+                        d.active ? g_theme.ar : fg, d.active ? g_theme.ag : fg, d.active ? g_theme.ab : fg, (d.active ? 0.9f : 0.65f) * ef);
+                }
+                if (d.is_default) {
+                    g_surf.icon_check(VOL_W - 22.0f, ry + DEV_ROW_H * 0.5f, 11.5f, g_theme.ar, g_theme.ag, g_theme.ab, ef);
+                }
+            }
+        }
     }
 
-    g_surf.stroke_round(0.5f, 0.5f, VOL_W - 1.0f, h - 1.0f, ui::ds::R_CARD, ui::ds::BORDER_W, fg, fg, fg, g_theme.dark ? ui::ds::RIM_DARK : ui::ds::RIM_LIGHT);
+    g_surf.glass_rim(0, 0, (float)VOL_W, (float)h, ui::ds::R_CARD, g_theme.dark);
     g_surf.end();
 }
 
@@ -283,29 +625,134 @@ static void open_vol(bool expand_too) {
     RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     g_base_x = wa.left + (wa.right - wa.left - VOL_W) / 2;
     g_bottom_y = wa.bottom - 16;
+    g_frame_ms = ui::refresh_interval_ms();
+    double now = ui::now_sec();
     if (!g_visible) {
         ui::dark_frame(g_hwnd, g_theme.dark);
-        ui::apply_acrylic(g_hwnd, g_theme.dark, g_theme.dark ? 180 : 210);
+        ui::apply_acrylic(g_hwnd, g_theme.dark, 0);
+        refresh_devices();
         g_surf.open(&g_eng, g_hwnd, VOL_W, VOL_COLLAPSED_H);
-        g_open_p.snap(0.0f); g_open_p.target = 1.0f;
+        g_open_tr.snap(0.0f);
+        g_open_tr.open(now);
         g_height.snap((float)VOL_COLLAPSED_H);
         g_chev.snap(0.0f); g_expand_fade.snap(0.0f);
         g_master_vis.snap(g_master);
+        g_mute_mix.snap(g_muted ? 1.0f : 0.0f);
+        g_thumb_r.snap(4.5f);
         g_expanded = false;
+        g_hover_dev = -1;
         g_visible = true; g_closing = false;
+        g_last_alpha = 0; g_last_win_y = g_bottom_y - VOL_COLLAPSED_H + 14; g_last_win_h = VOL_COLLAPSED_H;
         SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
-        SetWindowPos(g_hwnd, HWND_TOPMOST, g_base_x, g_bottom_y - VOL_COLLAPSED_H + 28, VOL_W, VOL_COLLAPSED_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(g_hwnd, HWND_TOPMOST, g_base_x, g_last_win_y, VOL_W, VOL_COLLAPSED_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else if (g_closing) {
-        g_closing = false; g_open_p.target = 1.0f;
+        g_closing = false;
+        g_open_tr.open(now);
+        SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else {
+        SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     if (expand_too) {
         g_expanded = !g_expanded;
-        if (g_expanded) { refresh_sessions(); refresh_monitors(); }
+        if (g_expanded) { refresh_sessions(); refresh_monitors(); refresh_devices(); }
         g_chev.target = g_expanded ? 1.0f : 0.0f;
         g_expand_fade.target = g_expanded ? 1.0f : 0.0f;
     }
-    g_last_input_ms = g_last_ms = GetTickCount64();
-    SetTimer(g_hwnd, 1, 6, nullptr);
+    g_last_input_ms = GetTickCount64();
+    g_last_t = now;
+    SetTimer(g_hwnd, 1, g_frame_ms, nullptr);
+}
+
+static void render_osd() {
+    if (!g_osd_visible || !g_osd_hwnd) return;
+    float op = std::clamp(g_osd_tr.progress, 0.0f, 1.0f);
+    int dy = (int)lroundf(14.0f * (1.0f - op));
+    int wy = g_osd_base_y + dy;
+    BYTE alpha = (BYTE)std::clamp((int)lroundf(op * 255.0f), 0, 255);
+    if (alpha != g_osd_last_alpha) {
+        SetLayeredWindowAttributes(g_osd_hwnd, 0, alpha, LWA_ALPHA);
+        g_osd_last_alpha = alpha;
+    }
+    if (wy != g_osd_last_y) {
+        SetWindowPos(g_osd_hwnd, nullptr, g_osd_base_x, wy, g_osd_w, OSD_H, SWP_NOZORDER | SWP_NOACTIVATE);
+        g_osd_last_y = wy;
+    }
+
+    g_osd_surf.resize(g_osd_w, OSD_H);
+    if (!g_osd_surf.begin()) return;
+    g_osd_surf.clear(0, 0, 0, 0);
+
+    g_osd_surf.glass_panel(0, 0, (float)g_osd_w, (float)OSD_H, ui::ds::R_CARD, g_theme.dark);
+
+    float fg = g_theme.fg();
+    bool accent_icon = (g_osd_kind == OsdKind::Device) || g_osd_lock_on;
+    float ir = accent_icon ? g_theme.ar : fg;
+    float ig = accent_icon ? g_theme.ag : fg;
+    float ib = accent_icon ? g_theme.ab : fg;
+    float ia = accent_icon ? 0.98f : 0.72f;
+
+    if (g_osd_kind == OsdKind::Lock) {
+        g_osd_surf.icon_lock_state(26.0f, 22.0f, 17.5f, g_osd_lock_on, ir, ig, ib, ia);
+    } else {
+        g_osd_surf.icon_output_device(26.0f, 22.0f, 17.5f, g_osd_dev_kind, ir, ig, ib, ia);
+    }
+    g_osd_surf.text(g_osd_text, 44.0f, 6.0f, (float)g_osd_w - 60.0f, 32.0f, 13.5f, 500, 1, fg, fg, fg, 0.96f);
+
+    float bp = std::clamp(g_osd_bar.value, 0.0f, 1.0f);
+    float iw = 34.0f + bp * 30.0f;
+    float io = 0.25f + bp * 0.75f;
+    g_osd_surf.fill_round((float)g_osd_w * 0.5f - iw * 0.5f, (float)OSD_H - 9.0f, iw, 3.0f, 1.5f, g_theme.ar, g_theme.ag, g_theme.ab, io);
+
+    g_osd_surf.glass_rim(0, 0, (float)g_osd_w, (float)OSD_H, ui::ds::R_CARD, g_theme.dark);
+    g_osd_surf.end();
+}
+
+static void show_osd(OsdKind kind, const std::wstring &text, int dev_kind, bool lock_on) {
+    if (!g_osd_hwnd) return;
+    g_theme.refresh();
+    g_osd_kind = kind;
+    g_osd_text = text;
+    g_osd_dev_kind = dev_kind;
+    g_osd_lock_on = lock_on;
+
+    if (!g_osd_surf.rt) g_osd_surf.open(&g_eng, g_osd_hwnd, OSD_MIN_W, OSD_H);
+    float tw = g_osd_surf.measure(text, 13.5f, 500);
+    g_osd_w = std::clamp((int)ceilf(tw + 74.0f), OSD_MIN_W, OSD_MAX_W);
+
+    RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    g_osd_base_x = wa.left + (wa.right - wa.left - g_osd_w) / 2;
+    g_osd_base_y = wa.bottom - OSD_H - 16;
+    if (g_visible) {
+        int vol_h = std::max(VOL_COLLAPSED_H, (int)lroundf(g_height.value));
+        g_osd_base_y -= (vol_h + 10);
+    }
+
+    double now = ui::now_sec();
+    g_frame_ms = ui::refresh_interval_ms();
+    float bar_target = (kind == OsdKind::Device || lock_on) ? 1.0f : 0.0f;
+    if (!g_osd_visible) {
+        ui::dark_frame(g_osd_hwnd, g_theme.dark);
+        ui::apply_acrylic(g_osd_hwnd, g_theme.dark, 0);
+        g_osd_surf.open(&g_eng, g_osd_hwnd, g_osd_w, OSD_H);
+        g_osd_tr.snap(0.0f);
+        g_osd_tr.open(now);
+        g_osd_bar.snap(kind == OsdKind::Device ? 0.0f : (lock_on ? 0.0f : 1.0f));
+        g_osd_bar.target = bar_target;
+        g_osd_visible = true; g_osd_closing = false;
+        g_osd_last_alpha = 0; g_osd_last_y = g_osd_base_y + 14;
+        SetLayeredWindowAttributes(g_osd_hwnd, 0, 0, LWA_ALPHA);
+        SetWindowPos(g_osd_hwnd, HWND_TOPMOST, g_osd_base_x, g_osd_last_y, g_osd_w, OSD_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else {
+        g_osd_closing = false;
+        g_osd_tr.open(now);
+        g_osd_bar.target = bar_target;
+        SetWindowPos(g_osd_hwnd, HWND_TOPMOST, g_osd_base_x, g_osd_base_y, g_osd_w, OSD_H, SWP_NOACTIVATE);
+        g_osd_last_y = g_osd_base_y;
+    }
+    g_osd_show_ms = GetTickCount64();
+    g_osd_last_t = now;
+    SetTimer(g_hwnd, 2, g_frame_ms, nullptr);
+    render_osd();
 }
 
 static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
@@ -321,12 +768,21 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
             if (kb->vkCode == 'V' && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000)) {
                 PostMessageW(g_hwnd, WM_USER + 42, 0, 0);
             }
+        } else if (wp == WM_KEYUP || wp == WM_SYSKEYUP) {
+            if (kb->vkCode == VK_CAPITAL || kb->vkCode == VK_NUMLOCK || kb->vkCode == VK_SCROLL) {
+                PostMessageW(g_hwnd, WM_USER + 45, kb->vkCode, 0);
+            }
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (hwnd == g_osd_hwnd) {
+        if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
@@ -342,29 +798,99 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (wp == VK_VOLUME_MUTE) {
             g_muted = !g_muted; if (g_ep) g_ep->SetMute(g_muted ? TRUE : FALSE, nullptr);
         }
-        if (!ui::is_exclusive_d3d_fullscreen()) open_vol(false);
+        open_vol(false);
         return 0;
     }
-    case WM_USER + 42: read_master(); if (!ui::is_exclusive_d3d_fullscreen()) open_vol(true); return 0;
-    case WM_USER + 43: read_master(); if (!ui::is_exclusive_d3d_fullscreen()) open_vol(false); return 0;
+    case WM_USER + 42: read_master(); open_vol(true); return 0;
+    case WM_USER + 43: read_master(); open_vol(false); return 0;
+    case WM_USER + 44: {
+        AudioDevItem dev;
+        if (!get_default_device_info(dev)) return 0;
+        if (dev.id == g_last_default_dev_id) return 0;
+        g_last_default_dev_id = dev.id;
+        g_last_self_ms = GetTickCount64();
+        rebind_master_endpoint();
+        if (g_expanded) {
+            refresh_devices();
+            refresh_sessions();
+        }
+        if (GetTickCount64() - g_last_self_dev_ms > 500) {
+            std::wstring nl = dev.name;
+            for (auto &c : nl) c = (wchar_t)towlower(c);
+            const wchar_t *short_name = (dev.kind == 2 ||
+                nl.find(L"headphone") != std::wstring::npos ||
+                nl.find(L"headset") != std::wstring::npos ||
+                nl.find(L"auricular") != std::wstring::npos ||
+                nl.find(L"airpod") != std::wstring::npos ||
+                nl.find(L"buds") != std::wstring::npos) ? L"Headphones" :
+                (dev.kind == 1 ? L"Bluetooth" : L"Speakers");
+            show_osd(OsdKind::Device, short_name, dev.kind, true);
+        }
+        return 0;
+    }
+    case WM_USER + 45: {
+        g_pending_lock_vk = (UINT)wp;
+        SetTimer(hwnd, 3, 20, nullptr);
+        return 0;
+    }
     case WM_TIMER: {
+        if (wp == 3) {
+            KillTimer(hwnd, 3);
+            bool on = (GetKeyState((int)g_pending_lock_vk) & 1) != 0;
+            std::wstring label;
+            if (g_pending_lock_vk == VK_CAPITAL) label = on ? L"Caps Lock On" : L"Caps Lock Off";
+            else if (g_pending_lock_vk == VK_NUMLOCK) label = on ? L"Num Lock On" : L"Num Lock Off";
+            else if (g_pending_lock_vk == VK_SCROLL) label = on ? L"Scroll Lock On" : L"Scroll Lock Off";
+            if (!label.empty()) show_osd(OsdKind::Lock, label, 0, on);
+            return 0;
+        }
+        if (wp == 2) {
+            double now_s = ui::now_sec();
+            float dt = (float)(now_s - g_osd_last_t);
+            g_osd_last_t = now_s;
+            ULONGLONG now = GetTickCount64();
+            if (!g_osd_closing && now - g_osd_show_ms > OSD_HIDE_MS) {
+                g_osd_closing = true;
+                g_osd_tr.close(now_s);
+            }
+            bool m = g_osd_tr.step(now_s);
+            m |= g_osd_bar.step_norm(dt);
+            if (g_osd_closing && !m && g_osd_tr.progress <= 0.004f) {
+                g_osd_visible = g_osd_closing = false;
+                g_osd_last_y = -99999; g_osd_last_alpha = -1;
+                ShowWindow(g_osd_hwnd, SW_HIDE);
+                g_osd_surf.close_rt();
+                KillTimer(hwnd, 2);
+                return 0;
+            }
+            render_osd();
+            return 0;
+        }
+        double now_s = ui::now_sec();
+        float dt = (float)(now_s - g_last_t);
+        g_last_t = now_s;
         ULONGLONG now = GetTickCount64();
-        float dt = (now - g_last_ms) / 1000.0f; g_last_ms = now;
         POINT pt; GetCursorPos(&pt); RECT rc{};
         bool over = GetWindowRect(hwnd, &rc) && PtInRect(&rc, pt);
         if (!g_closing && (over || g_drag_master || g_drag_sess >= 0 || g_drag_mon >= 0)) g_last_input_ms = now;
-        else if (!g_closing && now - g_last_input_ms > HIDE_MS) { g_closing = true; g_open_p.target = 0.0f; }
+        else if (!g_closing && now - g_last_input_ms > HIDE_MS) { g_closing = true; g_open_tr.close(now_s); }
 
         g_height.target = target_h();
-        bool m = g_open_p.step_norm(dt);
+        g_thumb_r.target = g_drag_master ? 3.7f : (g_hover_master ? 5.6f : 4.5f);
+        g_mute_mix.target = g_muted ? 1.0f : 0.0f;
+        bool m = g_open_tr.step(now_s);
         m |= g_height.step(dt);
         m |= g_chev.step_norm(dt);
         m |= g_expand_fade.step_norm(dt);
+        m |= g_thumb_r.step(dt, 0.01f, 0.01f);
+        m |= g_mute_mix.step_norm(dt);
         if (g_drag_master) g_master_vis.snap(g_master);
         else { g_master_vis.target = g_master; m |= g_master_vis.step_norm(dt); }
 
-        if (g_closing && !m && g_open_p.value <= 0.005f) {
+        if (g_closing && !m && g_open_tr.progress <= 0.004f) {
             g_visible = g_closing = g_expanded = false;
+            g_hover_master = false; g_hover_row = g_hover_mon = g_hover_dev = -1;
+            g_last_win_y = -99999; g_last_win_h = -1; g_last_alpha = -1;
             ShowWindow(hwnd, SW_HIDE);
             clear_monitors();
             g_surf.close_rt();
@@ -381,9 +907,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_muted = !g_muted; if (g_ep) g_ep->SetMute(g_muted ? TRUE : FALSE, nullptr);
         } else if (x >= VOL_W - 40 && x <= VOL_W - 4 && y >= 7 && y <= 43) {
             open_vol(true);
-        } else if (x >= 44 && x <= VOL_W - 72 && y >= 6 && y <= 42) {
+        } else if (x >= 44 && x <= VOL_W - 40 && y >= 0 && y <= VOL_COLLAPSED_H) {
             g_drag_master = true; SetCapture(hwnd);
-            g_master = std::clamp((x - 48.0f) / (VOL_W - 126.0f), 0.0f, 1.0f);
+            g_master = std::clamp((float)x / (float)VOL_W, 0.0f, 1.0f);
             if (g_ep) g_ep->SetMasterVolumeLevelScalar(g_master, nullptr);
         } else if (g_expanded) {
             for (int i = 0; i < (int)g_sessions.size(); ++i) {
@@ -412,6 +938,34 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     break;
                 }
             }
+            int dbase = devices_base_y();
+            if (g_devices.size() > 1) {
+                for (int i = 0; i < (int)g_devices.size(); ++i) {
+                    int ry = dbase + 28 + i * DEV_ROW_H;
+                    if (y >= ry && y < ry + DEV_ROW_H && x >= 8 && x <= VOL_W - 8) {
+                        auto &d = g_devices[i];
+                        bool hit_bt_btn = d.is_bt && d.has_container &&
+                            ((d.is_default && x >= VOL_W - 56 && x <= VOL_W - 32) || (!d.is_default && x >= VOL_W - 34));
+                        if (!d.active && d.is_bt && d.has_container) {
+                            bt_headset_toggle(d.container_id, true);
+                            show_osd(OsdKind::Device, L"Connecting\u2026", d.kind, true);
+                        } else if (hit_bt_btn) {
+                            bt_headset_toggle(d.container_id, false);
+                            show_osd(OsdKind::Device, L"Disconnected", d.kind, false);
+                        } else if (d.active) {
+                            g_last_self_ms = GetTickCount64();
+                            g_last_self_dev_ms = g_last_self_ms;
+                            if (set_default_audio_device(d.id)) {
+                                g_last_default_dev_id = d.id;
+                                rebind_master_endpoint();
+                                refresh_devices();
+                                refresh_sessions();
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
         }
         render_frame();
         return 0;
@@ -423,9 +977,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_MOUSEMOVE: {
         int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+        g_hover_master = (x >= 44 && x <= VOL_W - 40 && y >= 0 && y <= VOL_COLLAPSED_H);
         if (g_drag_master) {
             g_last_self_ms = GetTickCount64();
-            g_master = std::clamp((x - 48.0f) / (VOL_W - 126.0f), 0.0f, 1.0f);
+            g_master = std::clamp((float)x / (float)VOL_W, 0.0f, 1.0f);
             if (g_ep) g_ep->SetMasterVolumeLevelScalar(g_master, nullptr);
             g_last_input_ms = g_last_self_ms;
         } else if (g_drag_sess >= 0 && g_drag_sess < (int)g_sessions.size()) {
@@ -439,7 +994,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetMonitorBrightness(m.phys, m.cur);
             g_last_input_ms = GetTickCount64();
         } else if (g_expanded) {
-            int nhr = -1, nhm = -1;
+            int nhr = -1, nhm = -1, nhd = -1;
             for (int i = 0; i < (int)g_sessions.size(); ++i) {
                 int ry = 82 + i * VOL_ROW_H;
                 if (y >= ry && y < ry + VOL_ROW_H) { nhr = i; break; }
@@ -449,7 +1004,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int ry = base + 32 + i * VOL_ROW_H;
                 if (y >= ry && y < ry + VOL_ROW_H) { nhm = i; break; }
             }
-            g_hover_row = nhr; g_hover_mon = nhm;
+            int dbase = devices_base_y();
+            if (g_devices.size() > 1) {
+                for (int i = 0; i < (int)g_devices.size(); ++i) {
+                    int ry = dbase + 28 + i * DEV_ROW_H;
+                    if (y >= ry && y < ry + DEV_ROW_H) { nhd = i; break; }
+                }
+            }
+            g_hover_row = nhr; g_hover_mon = nhm; g_hover_dev = nhd;
         }
         return 0;
     }
@@ -474,14 +1036,14 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     g_theme.refresh();
     g_eng.init();
 
-    IMMDeviceEnumerator *en = nullptr;
-    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en) {
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&g_enum))) && g_enum) {
+        AudioDevItem initial_dev;
+        if (get_default_device_info(initial_dev)) g_last_default_dev_id = initial_dev.id;
         IMMDevice *dev = nullptr;
-        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eMultimedia, &dev)) && dev) {
+        if (SUCCEEDED(g_enum->GetDefaultAudioEndpoint(eRender, eMultimedia, &dev)) && dev) {
             dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void **)&g_ep);
             dev->Release();
         }
-        en->Release();
     }
     if (g_ep) g_ep->RegisterControlChangeNotify(&g_vol_cb);
     read_master();
@@ -497,14 +1059,24 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     ui::dark_frame(g_hwnd, g_theme.dark);
     ui::round_corners(g_hwnd, true);
     ui::disable_dwm_transitions(g_hwnd);
-    ui::apply_acrylic(g_hwnd, g_theme.dark, g_theme.dark ? 180 : 210);
+    ui::apply_acrylic(g_hwnd, g_theme.dark, 0);
     SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
 
+    g_osd_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        L"CppVolumePillWnd", L"OSD", WS_POPUP, -32000, -32000, OSD_MIN_W, OSD_H, nullptr, nullptr, hi, nullptr);
+    ui::dark_frame(g_osd_hwnd, g_theme.dark);
+    ui::round_corners(g_osd_hwnd, true);
+    ui::disable_dwm_transitions(g_osd_hwnd);
+    ui::apply_acrylic(g_osd_hwnd, g_theme.dark, 0);
+    SetLayeredWindowAttributes(g_osd_hwnd, 0, 0, LWA_ALPHA);
+
+    if (g_enum) g_enum->RegisterEndpointNotificationCallback(&g_dev_cb);
     g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, hook_proc, hi, 0);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     clear_sessions(); clear_monitors();
     if (g_ep) { g_ep->UnregisterControlChangeNotify(&g_vol_cb); g_ep->Release(); }
+    if (g_enum) { g_enum->UnregisterEndpointNotificationCallback(&g_dev_cb); g_enum->Release(); }
     if (g_hook) UnhookWindowsHookEx(g_hook);
     timeEndPeriod(1);
     return 0;

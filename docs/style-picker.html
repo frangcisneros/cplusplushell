@@ -1,0 +1,769 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Plasma Audio Pill — Selector de Estilo (inspirado en Smooth)</title>
+<style>
+  :root {
+    --bg: #0c0d11;
+    --panel: #14161c;
+    --border: rgba(255,255,255,0.09);
+    --text: #f3f4f6;
+    --dim: rgba(243,244,246,0.65);
+    --accent: #60a5fa;
+    --good: #4ade80;
+    --warn: #fbbf24;
+    --bad: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  header {
+    position: sticky; top: 0; z-index: 50;
+    background: rgba(12,13,17,0.86);
+    backdrop-filter: blur(18px);
+    border-bottom: 1px solid var(--border);
+    padding: 14px 24px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px; justify-content: space-between;
+  }
+  header h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+  header p { margin: 2px 0 0; font-size: 12px; color: var(--dim); }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .seg {
+    display: inline-flex; background: rgba(255,255,255,0.06);
+    border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 2px;
+  }
+  .seg button {
+    border: 0; background: transparent; color: var(--dim); padding: 5px 10px;
+    border-radius: 7px; font-size: 12px; cursor: pointer; font-weight: 500;
+  }
+  .seg button.active { background: rgba(255,255,255,0.14); color: #fff; }
+  .slider-wrap { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim); }
+  .slider-wrap input[type=range] { width: 96px; accent-color: var(--accent); }
+  main { max-width: 1260px; margin: 0 auto; padding: 24px; display: flex; flex-direction: column; gap: 34px; }
+  .note-bug {
+    background: rgba(251,191,36,0.09); border: 1px solid rgba(251,191,36,0.28);
+    border-radius: 12px; padding: 12px 16px; font-size: 13px; color: #fde68a;
+  }
+  section h2 {
+    margin: 0 0 4px; font-size: 18px; font-weight: 600;
+    display: flex; align-items: center; gap: 8px;
+  }
+  section .sub { margin: 0 0 14px; font-size: 13px; color: var(--dim); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--panel); border: 1.5px solid var(--border);
+    border-radius: 16px; overflow: hidden; display: flex; flex-direction: column;
+    transition: border-color .16s ease, transform .16s ease, box-shadow .16s ease;
+    cursor: pointer;
+  }
+  .card:hover { border-color: rgba(255,255,255,0.22); transform: translateY(-2px); }
+  .card.selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(96,165,250,0.22);
+  }
+  .stage {
+    height: 158px; position: relative; overflow: hidden;
+    display: flex; align-items: center; justify-content: center; padding: 18px;
+  }
+  .stage.tall { height: 196px; }
+  .stage.xl { height: 224px; }
+  .stage::before {
+    content: ""; position: absolute; inset: 0;
+    background: var(--stage-bg);
+  }
+  .stage.bg-wall::before {
+    background:
+      radial-gradient(circle at 18% 25%, #3b82f6 0%, transparent 52%),
+      radial-gradient(circle at 82% 20%, #a855f7 0%, transparent 48%),
+      radial-gradient(circle at 65% 88%, #ec4899 0%, transparent 50%),
+      radial-gradient(circle at 12% 85%, #14b8a6 0%, transparent 45%),
+      #0f172a;
+  }
+  .stage.bg-split::before {
+    background: linear-gradient(90deg, #09090b 0 49.5%, #e5e7eb 49.5% 50.5%, #f8fafc 50.5% 100%);
+  }
+  .stage.bg-warm::before {
+    background:
+      radial-gradient(circle at 20% 30%, #f59e0b 0%, transparent 50%),
+      radial-gradient(circle at 85% 70%, #ef4444 0%, transparent 55%),
+      radial-gradient(circle at 50% 90%, #3b82f6 0%, transparent 55%),
+      #1e1b2e;
+  }
+  .stage > * { position: relative; z-index: 1; }
+  .body { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+  .head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .title { font-size: 14px; font-weight: 600; }
+  .badge {
+    font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+    background: rgba(96,165,250,0.16); color: #93c5fd; text-transform: uppercase; letter-spacing: 0.04em;
+  }
+  .badge.smooth { background: rgba(74,222,128,0.16); color: #86efac; }
+  .desc { font-size: 12px; color: var(--dim); margin: 0; }
+  .note-box {
+    width: 100%; margin-top: auto; min-height: 46px; resize: vertical;
+    background: rgba(255,255,255,0.04); border: 1px solid var(--border);
+    border-radius: 9px; padding: 7px 9px; color: var(--text);
+    font: 12px/1.35 inherit; outline: none;
+  }
+  .note-box:focus { border-color: var(--accent); background: rgba(255,255,255,0.06); }
+  .sec-note {
+    width: 100%; min-height: 50px; margin-top: 12px;
+    background: rgba(255,255,255,0.035); border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px 11px; color: var(--text); font: 12.5px inherit;
+  }
+  .checks {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px;
+  }
+  .chk {
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 999px;
+    font-size: 12.5px; cursor: pointer; user-select: none;
+  }
+  .chk input { accent-color: var(--accent); }
+  .export-panel {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 16px; padding: 18px; display: flex; flex-direction: column; gap: 12px;
+  }
+  pre#jsonOut {
+    margin: 0; padding: 14px; background: #0a0b0f; border: 1px solid var(--border);
+    border-radius: 10px; font-size: 12px; overflow: auto; max-height: 360px;
+    color: #93c5fd; font-family: "Cascadia Code", Consolas, monospace;
+  }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .btn {
+    border: 1px solid var(--border); background: rgba(255,255,255,0.08);
+    color: #fff; padding: 9px 16px; border-radius: 10px; font-size: 13px;
+    font-weight: 600; cursor: pointer;
+  }
+  .btn.primary { background: #3b82f6; border-color: #60a5fa; }
+  .btn:hover { filter: brightness(1.1); }
+  .copied { font-size: 12.5px; color: var(--good); opacity: 0; transition: opacity .2s; }
+  .copied.show { opacity: 1; }
+
+  /* Preview helper classes */
+  .pv-panel {
+    transition: all .22s cubic-bezier(.16,1,.3,1);
+    position: relative; overflow: hidden;
+  }
+  .pv-row { display: flex; align-items: center; gap: 8px; }
+  .pv-bar { height: 5px; border-radius: 99px; background: rgba(128,128,128,0.28); overflow: hidden; position: relative; }
+  .pv-bar > i { display: block; height: 100%; border-radius: 99px; }
+  .pv-dot {
+    width: 12px; height: 12px; border-radius: 50%;
+    position: absolute; top: 50%; transform: translate(-50%,-50%);
+    box-shadow: 0 1px 4px rgba(0,0,0,0.4);
+  }
+  .pv-art {
+    border-radius: 8px; flex-shrink: 0;
+    background: linear-gradient(135deg, #d97706, #92400e 45%, #1e293b);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; color: rgba(255,255,255,0.85); font-weight: 700;
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,0.16);
+  }
+  .pv-tick {
+    position: absolute; top: -3px; bottom: -3px; width: 2px; border-radius: 1px;
+  }
+  .ring-ico { width: 22px; height: 22px; border-radius: 50%; display: inline-block; }
+  .anim-demo {
+    width: 100%; height: 42px; display: flex; align-items: center; justify-content: center;
+  }
+  .anim-pill {
+    width: 160px; height: 32px; border-radius: 999px;
+    background: rgba(96,165,250,0.28); border: 1px solid rgba(255,255,255,0.22);
+    display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 600;
+  }
+  @keyframes k-bounce {
+    0% { transform: translateY(18px) scale(0.88); opacity: 0; }
+    55% { transform: translateY(-4px) scale(1.03); opacity: 1; }
+    78% { transform: translateY(1.5px) scale(0.99); opacity: 1; }
+    100% { transform: translateY(0) scale(1); opacity: 1; }
+  }
+  @keyframes k-calm {
+    0% { transform: translateY(14px) scale(0.96); opacity: 0; }
+    100% { transform: translateY(0) scale(1); opacity: 1; }
+  }
+  @keyframes k-snap {
+    0% { transform: translateY(8px); opacity: 0; }
+    100% { transform: translateY(0); opacity: 1; }
+  }
+  .card:hover .anim-bounce { animation: k-bounce 0.55s ease both; }
+  .card:hover .anim-calm { animation: k-calm 0.38s cubic-bezier(.16,1,.3,1) both; }
+  .card:hover .anim-snap { animation: k-snap 0.16s ease-out both; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Selector de Estilo — Plasma Audio Pill + Spotlight + Cuotas IA</h1>
+    <p>Elegí una opción por categoría, anotá lo que quieras en cada una y copiame el JSON al final.</p>
+  </div>
+  <div class="toolbar">
+    <div class="seg" id="themeToggle">
+      <button data-theme="dark" class="active">Oscuro</button>
+      <button data-theme="light">Claro</button>
+    </div>
+    <div class="seg" id="bgToggle">
+      <button data-bg="bg-wall" class="active">Wallpaper</button>
+      <button data-bg="bg-split">Mitad N/B</button>
+      <button data-bg="bg-warm">Cálido</button>
+    </div>
+    <div class="slider-wrap">
+      <span>Opacidad: <b id="opVal">68%</b></span>
+      <input type="range" id="opSlider" min="30" max="96" value="68" />
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="note-bug">
+    <b>Sobre las "puntas redondeadas raras" en tu captura:</b> Windows 11 DWM (<code>DWMWCP_ROUND</code>) recorta la ventana a <b>8px</b>, pero nosotros dibujábamos una tarjeta de <b>14px</b> adentro — por eso asomaban esas 4 orejitas en las esquinas. En la versión final se corrige definitivamente: o usamos <code>DWMWCP_DONOTROUND</code> + recorte/composición exacta al radio elegido (Smooth 16px / Pill), o <code>8px</code> nativo exacto.
+  </div>
+
+  <div id="sections"></div>
+
+  <section class="export-panel">
+    <h2>Tu configuración (JSON para pegarme)</h2>
+    <p class="sub" style="margin-bottom:0">Se actualiza automáticamente cada vez que elegís algo, movés la opacidad o escribís una nota.</p>
+    <div class="btn-row">
+      <button class="btn primary" id="copyBtn">Copiar JSON</button>
+      <button class="btn" id="dlBtn">Descargar JSON</button>
+      <button class="btn" id="resetBtn">Resetear selecciones</button>
+      <span class="copied" id="copiedMsg">¡JSON copiado al portapapeles!</span>
+    </div>
+    <pre id="jsonOut"></pre>
+  </section>
+</main>
+
+<script>
+const state = {
+  previewTheme: "dark",
+  previewBg: "bg-wall",
+  opacity: 0.68,
+  picks: {
+    material: "smooth-glass",
+    corners: "smooth-16",
+    volume_style: "smooth-pill",
+    media_style: "split-lyrics",
+    lyrics_mode: "verse-2lines",
+    spotlight_style: "smooth-glass",
+    cuotas_style: "smooth-glass",
+    cuotas_tray: "ring",
+    motion: "smooth-playful",
+    accent: "wallpaper"
+  },
+  folders: ["Downloads", "Documents", "Desktop", "GitHub", "Pictures", "Home"],
+  notes: {},        // option key -> note
+  sectionNotes: {}, // section key -> note
+  generalNote: ""
+};
+
+const MATERIALS = [
+  { id: "smooth-glass", name: "Smooth Wallpaper Glass", badge: "smooth", desc: "El más parecido a fursonek/smooth: vidrio teñido con el hue del acento/fondo, borde degradado 16%→4.8%, cards internas al 6.5% (oscuro) o 46% (claro) y blur fuerte." },
+  { id: "liquid-glass", name: "Liquid Glass (muy transparente)", badge: "nuevo", desc: "Estilo Apple Liquid Glass: blur medio, mucha transparencia, doble reflejo especular arriba/abajo y sensación de cristal flotante." },
+  { id: "acrylic-frost", name: "Ultra-Frosted Acrylic", badge: "blur+", desc: "Blur esmerilado denso tipo Windows 11 con grano muy suave y alto contraste de lectura incluso sobre fondos ruidosos." },
+  { id: "mica-native", name: "Mica Sutil", badge: "nativo", desc: "Más cuerpo y sobriedad, tintado suave con poco brillo — ideal si te molesta ver mucho texto detrás." },
+  { id: "obsidian-flat", name: "Obsidian / Paper Flat", badge: "mínimo", desc: "Casi opaco, sin blur ni brillos, solo borde hairline de 1px. Ultra nítido y consume menos GPU." }
+];
+
+const CORNERS = [
+  { id: "smooth-16", r: 16, name: "Smooth 16px (sin puntas raras)", badge: "smooth", desc: "Igual que Smooth. Se desactiva DWMWCP_ROUND (8px) y se recorta la ventana/composición exactamente a 16px." },
+  { id: "pill-full", r: 24, name: "Full Pill / 24px", badge: "orgánico", desc: "Cápsula bien redondeada para Volume/OSD y tarjetas suaves (20px en Spotlight/Cuotas). Cero artefactos de esquina." },
+  { id: "win11-8", r: 8, name: "Windows 11 Nativo 8px", badge: "exacto", desc: "Coincide 1:1 con DWMWCP_ROUND de Windows 11. Máxima integración nativa y sombra DWM real." },
+  { id: "sharp-4", r: 4, name: "Sharp Technical 4px", badge: "pro", desc: "Rectángulo casi recto, estilo Raycast/editorial minimalista." }
+];
+
+const ACCENT_HEX = {
+  wallpaper: "#a78bfa",
+  "album-and-win": "#3b82f6",
+  emerald: "#34d399",
+  amber: "#fbbf24",
+  rose: "#fb7185"
+};
+
+function currentAccent() { return ACCENT_HEX[state.picks.accent] || "#60a5fa"; }
+function currentRadius(cap = 999) {
+  const c = CORNERS.find(x => x.id === state.picks.corners) || CORNERS[0];
+  return Math.min(c.r, cap);
+}
+
+function panelStyle(matId, rad, isDark = state.previewTheme === "dark", op = state.opacity) {
+  const a = currentAccent();
+  const opLight = 1 - (1 - op) * 0.62;
+  if (matId === "smooth-glass") {
+    return isDark
+      ? `background: linear-gradient(180deg, rgba(22,20,34,${op}), rgba(13,12,22,${Math.min(0.95, op+0.09)})); backdrop-filter: blur(22px) saturate(1.35); border: 1px solid rgba(255,255,255,0.16); box-shadow: 0 12px 32px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.22); color:#f6f6f8; border-radius:${rad}px;`
+      : `background: linear-gradient(180deg, rgba(246,245,255,${opLight}), rgba(235,236,246,${Math.min(0.97, opLight+0.06)})); backdrop-filter: blur(22px) saturate(1.35); border: 1px solid rgba(255,255,255,0.75); box-shadow: 0 12px 30px rgba(0,0,0,0.18), inset 0 1px 0 rgba(255,255,255,0.95); color:#16161a; border-radius:${rad}px;`;
+  }
+  if (matId === "liquid-glass") {
+    const lop = Math.max(0.18, op - 0.34);
+    return isDark
+      ? `background: linear-gradient(145deg, rgba(255,255,255,0.18), rgba(15,17,24,${lop}) 45%, rgba(255,255,255,0.08)); backdrop-filter: blur(12px) saturate(1.7); border: 1px solid rgba(255,255,255,0.34); box-shadow: 0 14px 36px rgba(0,0,0,0.38), inset 0 1px 0 rgba(255,255,255,0.55), inset 0 -1px 0 rgba(255,255,255,0.20); color:#fff; border-radius:${rad}px;`
+      : `background: linear-gradient(145deg, rgba(255,255,255,0.68), rgba(240,244,252,${Math.max(0.28, lop+0.12)}) 45%, rgba(255,255,255,0.48)); backdrop-filter: blur(12px) saturate(1.7); border: 1px solid rgba(255,255,255,0.92); box-shadow: 0 14px 34px rgba(0,0,0,0.14), inset 0 1px 0 #fff, inset 0 -1px 0 rgba(255,255,255,0.7); color:#0f172a; border-radius:${rad}px;`;
+  }
+  if (matId === "acrylic-frost") {
+    const fop = Math.min(0.92, op + 0.06);
+    return isDark
+      ? `background: rgba(24,25,29,${fop}); backdrop-filter: blur(32px) saturate(1.1); border: 1px solid rgba(255,255,255,0.11); box-shadow: 0 10px 28px rgba(0,0,0,0.48), inset 0 1px 0 rgba(255,255,255,0.10); color:#f3f4f6; border-radius:${rad}px;`
+      : `background: rgba(249,250,251,${Math.min(0.95, fop+0.06)}); backdrop-filter: blur(32px) saturate(1.1); border: 1px solid rgba(0,0,0,0.09); box-shadow: 0 10px 26px rgba(0,0,0,0.15), inset 0 1px 0 rgba(255,255,255,0.9); color:#111827; border-radius:${rad}px;`;
+  }
+  if (matId === "mica-native") {
+    return isDark
+      ? `background: rgba(30,31,36,0.90); backdrop-filter: blur(18px); border: 1px solid rgba(255,255,255,0.08); box-shadow: 0 8px 24px rgba(0,0,0,0.42); color:#f3f4f6; border-radius:${rad}px;`
+      : `background: rgba(245,245,247,0.93); backdrop-filter: blur(18px); border: 1px solid rgba(0,0,0,0.08); box-shadow: 0 8px 22px rgba(0,0,0,0.12); color:#18181b; border-radius:${rad}px;`;
+  }
+  // obsidian-flat
+  return isDark
+    ? `background: #141519; border: 1px solid rgba(255,255,255,0.13); box-shadow: 0 10px 24px rgba(0,0,0,0.5); color:#f4f4f5; border-radius:${rad}px;`
+    : `background: #ffffff; border: 1px solid rgba(0,0,0,0.12); box-shadow: 0 8px 20px rgba(0,0,0,0.12); color:#18181b; border-radius:${rad}px;`;
+}
+
+function fgDim() { return state.previewTheme === "dark" ? "rgba(255,255,255,0.62)" : "rgba(0,0,0,0.56)"; }
+function fgCard() { return state.previewTheme === "dark" ? "rgba(255,255,255,0.07)" : "rgba(255,255,255,0.55)"; }
+
+const SECTIONS = [
+  {
+    key: "material",
+    title: "1. Material y transparencia (global)",
+    sub: "Probá los botones Oscuro/Claro, Wallpaper/Mitad N-B y el slider de Opacidad arriba para comparar cómo se lee.",
+    stageClass: "",
+    items: MATERIALS.map(m => ({
+      ...m,
+      render: () => {
+        const ac = currentAccent();
+        return `<div class="pv-panel" style="${panelStyle(m.id, currentRadius(18))} width:268px; padding:12px 14px;">
+          <div class="pv-row" style="justify-content:space-between; margin-bottom:8px;">
+            <span style="font-size:12.5px;font-weight:600;">Headphones</span>
+            <span style="font-size:11px;color:${ac};font-weight:600;">62%</span>
+          </div>
+          <div class="pv-bar" style="height:6px;">
+            <i style="width:62%;background:${ac};"></i>
+          </div>
+          <div style="margin-top:9px;padding:6px 8px;border-radius:7px;background:${fgCard()};font-size:11px;color:${fgDim()};">
+            Tarjeta interna de contraste
+          </div>
+        </div>`;
+      }
+    }))
+  },
+  {
+    key: "corners",
+    title: "2. Esquinas y recorte (chau puntas raras)",
+    sub: "Cómo se ve el contorno exacto sobre el fondo mitad negro / mitad blanco.",
+    bgOverride: "bg-split",
+    items: CORNERS.map(c => ({
+      ...c,
+      render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, c.r)} width:256px; height:58px; display:flex; align-items:center; justify-content:space-between; padding:0 16px;">
+        <span style="font-size:13px;">🔊</span>
+        <div class="pv-bar" style="width:130px;height:6px;"><i style="width:62%;background:${currentAccent()};"></i></div>
+        <span style="font-size:12.5px;font-weight:600;">62</span>
+      </div>`
+    }))
+  },
+  {
+    key: "volume_style",
+    title: "3. Volume Pill + OSD (F8 / Caps Lock)",
+    sub: "Cómo se ve la barra de volumen y el aviso compacto de Headphones / Speakers / Caps Lock.",
+    items: [
+      {
+        id: "smooth-pill", name: "Smooth Capsule", badge: "smooth",
+        desc: "Barra gruesa tipo iOS/Smooth sin thumb flotante, ícono nítido y OSD compacta con barra inferior animada.",
+        render: () => `<div style="display:flex;flex-direction:column;gap:10px;align-items:center;">
+          <div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(24))} width:252px;height:46px;display:flex;align-items:center;gap:11px;padding:0 14px;">
+            <span style="font-size:14px;">🔊</span>
+            <div class="pv-bar" style="flex:1;height:10px;"><i style="width:62%;background:${currentAccent()};"></i></div>
+            <span style="font-size:12.5px;font-weight:600;width:24px;text-align:right;">62</span>
+            <span style="font-size:10px;opacity:.7;">▾</span>
+          </div>
+          <div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(20))} height:36px;padding:0 16px;display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;">
+            <span>🎧</span><span>Headphones</span>
+          </div>
+        </div>`
+      },
+      {
+        id: "block-meter", name: "Liquid Fill Meter", badge: "limpio",
+        desc: "El fondo entero de la pill se llena de color translúcido como nivel. Ultra limpio y legible de reojo.",
+        render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(22))} width:252px;height:48px;display:flex;align-items:center;justify-content:space-between;padding:0 16px;">
+          <div style="position:absolute;inset:0 auto 0 0;width:62%;background:${currentAccent()};opacity:.28;"></div>
+          <span style="position:relative;font-size:13px;font-weight:600;">🔊 &nbsp;Headphones</span>
+          <span style="position:relative;font-size:14px;font-weight:700;">62%</span>
+        </div>`
+      },
+      {
+        id: "fluent-refined", name: "Fluent 2 Refinado", badge: "familiar",
+        desc: "Mantiene la estructura que ya conocés (track fino + thumb circular), pero con las esquinas y vidrio corregidos.",
+        render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(14))} width:252px;height:46px;display:flex;align-items:center;gap:12px;padding:0 14px;">
+          <span style="font-size:14px;">🔊</span>
+          <div class="pv-bar" style="flex:1;height:4px;overflow:visible;">
+            <i style="width:62%;background:${currentAccent()};"></i>
+            <span class="pv-dot" style="left:62%;background:${currentAccent()};border:2px solid #fff;"></span>
+          </div>
+          <span style="font-size:12.5px;font-weight:500;">62</span>
+          <span style="font-size:10px;opacity:.65;">▾</span>
+        </div>`
+      },
+      {
+        id: "minimal-line", name: "Minimal Hairline", badge: "sutil",
+        desc: "Pill ultra baja y discreta con número grande y barra fina inferior.",
+        render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(14))} width:220px;height:44px;padding:8px 14px 6px;display:flex;flex-direction:column;justify-content:space-between;">
+          <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;"><span>🔊 Volume</span><span>62%</span></div>
+          <div class="pv-bar" style="height:3px;"><i style="width:62%;background:${currentAccent()};"></i></div>
+        </div>`
+      }
+    ]
+  },
+  {
+    key: "media_style",
+    title: "4. Media Pill (visor arriba de la barra)",
+    sub: "Solo se abre al tocar la pill de media. Elegí cómo querés ver la tapa, controles y letras.",
+    stageClass: "tall",
+    items: [
+      {
+        id: "split-lyrics", name: "Smooth Card + 2 líneas de letra", badge: "smooth",
+        desc: "Tapa grande + color dominante + controles limpios + bloque de letra con línea actual brillante y la siguiente tenue.",
+        render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(18))} width:310px;padding:12px;">
+          <div style="display:flex;gap:11px;align-items:center;">
+            <div class="pv-art" style="width:54px;height:54px;">BD</div>
+            <div style="flex:1;min-width:0;">
+              <div style="font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">One of Us Must Know</div>
+              <div style="font-size:11px;color:${fgDim()};">Bob Dylan</div>
+              <div class="pv-bar" style="margin-top:7px;height:4px;"><i style="width:42%;background:#d97706;"></i></div>
+            </div>
+            <div style="font-size:13px;letter-spacing:4px;opacity:.92;">⏮ ⏸ ⏭</div>
+          </div>
+          <div style="margin-top:10px;padding:8px 10px;border-radius:10px;background:${fgCard()};">
+            <div style="font-size:11.5px;font-weight:600;color:${currentAccent()};">I didn't mean to treat you so bad</div>
+            <div style="font-size:10.5px;color:${fgDim()};margin-top:2px;">You shouldn't take it so personal</div>
+          </div>
+        </div>`
+      },
+      {
+        id: "cover-bleed", name: "Full-Bleed Album Blur", badge: "inmersivo",
+        desc: "La carátula difuminada llena toda la tarjeta con un velo oscuro/claro para que siempre se lea la letra y los controles.",
+        render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(18))} width:310px;padding:13px;color:#fff;border-color:rgba(255,255,255,0.22);">
+          <div style="position:absolute;inset:0;background:radial-gradient(circle at 20% 25%, #d97706, transparent 60%), linear-gradient(135deg,#451a03,#0f172a);opacity:.88;"></div>
+          <div style="position:relative;display:flex;gap:11px;align-items:center;">
+            <div class="pv-art" style="width:52px;height:52px;">BD</div>
+            <div style="flex:1;">
+              <div style="font-size:13px;font-weight:700;">One of Us Must Know</div>
+              <div style="font-size:11px;opacity:.76;">Bob Dylan · 1:58 / 4:55</div>
+            </div>
+          </div>
+          <div style="position:relative;margin-top:9px;font-size:12px;font-weight:600;text-align:center;">“I didn't mean to treat you so bad”</div>
+          <div style="position:relative;display:flex;align-items:center;justify-content:center;gap:18px;margin-top:8px;font-size:13px;">
+            <span>⏮</span><span style="background:rgba(255,255,255,0.2);border-radius:99px;padding:2px 12px;">⏸</span><span>⏭</span>
+          </div>
+        </div>`
+      },
+      {
+        id: "compact-strip", name: "Compact Strip", badge: "compacto",
+        desc: "Todo en una sola fila limpia + línea opcional de letra fina abajo.",
+        render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(18))} width:310px;padding:10px 12px;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <div class="pv-art" style="width:36px;height:36px;border-radius:7px;">BD</div>
+            <div style="flex:1;min-width:0;">
+              <div style="font-size:12px;font-weight:600;">One of Us Must Know</div>
+              <div style="font-size:10.5px;color:${fgDim()};">I didn't mean to treat you so bad</div>
+            </div>
+            <span style="font-size:13px;letter-spacing:3px;">⏮ ⏸ ⏭</span>
+          </div>
+          <div class="pv-bar" style="margin-top:8px;height:3px;"><i style="width:42%;background:${currentAccent()};"></i></div>
+        </div>`
+      }
+    ]
+  },
+  {
+    key: "lyrics_mode",
+    title: "5. Comportamiento de la letra (.lrc)",
+    sub: "Para que nunca más sientas que 'no se ve la letra'.",
+    items: [
+      { id: "verse-2lines", name: "2 líneas animadas en el visor", badge: "recomendado", desc: "Línea actual grande en color de acento/blanco + siguiente línea debajo más tenue. Si no hay letra, muestra un estado sutil 'Sin letra'.", render: () => `<div style="text-align:center;font-size:12px;"><div style="font-weight:700;font-size:13.5px;">I didn't mean to treat you so bad</div><div style="opacity:.52;margin-top:4px;">You shouldn't take it so personal</div></div>` },
+      { id: "always-box", name: "Siempre visible + indicador", badge: "claro", desc: "Reserva siempre el espacio de letra (evita que la tarjeta salte de tamaño). Muestra 'Buscando letra…' / 'Sin letra'.", render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, 12)} padding:10px 14px;width:270px;text-align:center;font-size:11.5px;"><span style="opacity:.7;">♪ Buscando letra en LRCLIB…</span></div>` },
+      { id: "taskbar-ticker", name: "En la pill de la taskbar también", badge: "smooth", desc: "Mientras suena, la segunda línea de la pill en la barra reemplaza el artista por la letra actual.", render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, 12)} padding:7px 11px;width:270px;display:flex;align-items:center;gap:9px;"><div class="pv-art" style="width:28px;height:28px;font-size:9px;">BD</div><div style="flex:1;min-width:0;"><div style="font-size:11.5px;font-weight:600;">One of Us Must Know</div><div style="font-size:10px;color:${currentAccent()};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">♪ I didn't mean to treat you…</div></div><span style="color:${currentAccent()};font-size:11px;">▂▆▄█</span></div>` },
+      { id: "off", name: "Solo si yo activo un botón", badge: "minimal", desc: "Visor limpio por defecto, con un ícono de letra para mostrar/ocultar cuando quieras.", render: () => `<div style="font-size:12px;opacity:.72;">Botón <b>♪</b> en la esquina del visor</div>` }
+    ]
+  },
+  {
+    key: "spotlight_style",
+    title: "6. Spotlight + carpetas comunes",
+    sub: "Elegí el look del buscador y abajo marcá qué carpetas querés que aparezcan rápido.",
+    stageClass: "tall",
+    items: [
+      {
+        id: "smooth-glass", name: "Smooth Floating Command", badge: "smooth",
+        desc: "Vidrio teñido, barra de búsqueda amplia, tarjetas suaves y chips de categoría (App / Carpeta / Archivo).",
+        render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(18))} width:312px;padding:10px;">
+          <div style="display:flex;align-items:center;gap:8px;padding:6px 8px 10px;border-bottom:1px solid rgba(128,128,128,0.2);">
+            <span>🔍</span><span style="font-size:13px;font-weight:500;">down</span><span style="width:2px;height:15px;background:${currentAccent()};display:inline-block;"></span>
+          </div>
+          <div style="margin-top:7px;padding:7px 9px;border-radius:10px;background:${fgCard()};display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+            <span>📁 <b>Downloads</b></span><span style="font-size:10px;opacity:.65;padding:1px 6px;border-radius:6px;background:rgba(128,128,128,0.18);">Carpeta</span>
+          </div>
+          <div style="padding:7px 9px;display:flex;justify-content:space-between;align-items:center;font-size:12px;opacity:.8;">
+            <span>📄 resumen.pdf</span><span style="font-size:10px;opacity:.6;">Everything</span>
+          </div>
+        </div>`
+      },
+      {
+        id: "raycast-clean", name: "Raycast Compact", badge: "rápido",
+        desc: "Más compacto, filas finas y badges de atajo (↵ Abrir, Ctrl+Shift+↵ Admin).",
+        render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(12))} width:312px;padding:8px;">
+          <div style="display:flex;align-items:center;gap:8px;padding:5px 8px 8px;border-bottom:1px solid rgba(128,128,128,0.2);font-size:12.5px;">
+            <span>🔍</span><span style="opacity:.75;">Buscar apps, carpetas o archivos…</span>
+          </div>
+          <div style="margin-top:5px;padding:6px 8px;border-radius:7px;background:${currentAccent()}26;display:flex;justify-content:space-between;font-size:11.5px;">
+            <span>📁 GitHub</span><span style="opacity:.75;font-size:10px;">↵ Abrir</span>
+          </div>
+          <div style="padding:6px 8px;display:flex;justify-content:space-between;font-size:11.5px;opacity:.78;">
+            <span>📁 Documents</span><span style="opacity:.6;font-size:10px;">Carpeta</span>
+          </div>
+        </div>`
+      },
+      {
+        id: "apple-airy", name: "Apple Spotlight Airy", badge: "cristal",
+        desc: "Mucho aire, tipografía más grande y resultados minimalistas sin bordes internos.",
+        render: () => `<div class="pv-panel" style="${panelStyle('liquid-glass', currentRadius(22))} width:312px;padding:13px 16px;">
+          <div style="font-size:16px;font-weight:400;opacity:.9;">🔍 &nbsp;Downloads</div>
+          <div style="height:1px;background:rgba(128,128,128,0.22);margin:10px 0;"></div>
+          <div style="font-size:12.5px;display:flex;justify-content:space-between;padding:4px 0;"><span>📁 Downloads</span><span style="opacity:.55;">C:\\Users\\…</span></div>
+          <div style="font-size:12.5px;display:flex;justify-content:space-between;padding:4px 0;opacity:.75;"><span>📄 factura.pdf</span><span style="opacity:.55;">Downloads</span></div>
+        </div>`
+      }
+    ]
+  },
+  {
+    key: "cuotas_style",
+    title: "7. Cuotas IA (popover y bandeja)",
+    sub: "Elegí cómo se ve el panel de OpenCode Go / Antigravity y los 2 íconos en la bandeja.",
+    stageClass: "tall",
+    items: [
+      {
+        id: "smooth-glass", name: "Smooth Glass Dashboard", badge: "smooth",
+        desc: "Vidrio teñido oscuro/claro, gráfico limpio, barras de progreso con marca vertical de ritmo (gone) y badges verdes/ámbar/rojo.",
+        render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(16))} width:308px;padding:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <span style="font-size:12.5px;font-weight:600;">38% mensual consumida</span>
+            <span style="font-size:10px;font-weight:700;padding:2px 7px;border-radius:99px;background:rgba(74,222,128,0.18);color:#4ade80;">62% queda</span>
+          </div>
+          <div style="padding:8px;border-radius:9px;background:${fgCard()};display:flex;flex-direction:column;gap:7px;">
+            <div style="display:flex;align-items:center;gap:8px;font-size:11px;">
+              <span style="width:74px;">OpenCode</span>
+              <div class="pv-bar" style="flex:1;overflow:visible;"><i style="width:38%;background:#4ade80;"></i><span class="pv-tick" style="left:50%;background:currentColor;opacity:.75;"></span></div>
+              <b>62%</b>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;font-size:11px;">
+              <span style="width:74px;">Gemini · sem</span>
+              <div class="pv-bar" style="flex:1;overflow:visible;"><i style="width:72%;background:#fbbf24;"></i><span class="pv-tick" style="left:60%;background:currentColor;opacity:.75;"></span></div>
+              <b>28%</b>
+            </div>
+          </div>
+        </div>`
+      },
+      {
+        id: "compact-cards", name: "2 Cards lado a lado", badge: "compacto",
+        desc: "OpenCode y Antigravity en dos tarjetas compactas con anillo grande y reset debajo.",
+        render: () => `<div class="pv-panel" style="${panelStyle(state.picks.material, currentRadius(16))} width:308px;padding:11px;display:grid;grid-template-columns:1fr 1fr;gap:9px;">
+          <div style="padding:10px;border-radius:11px;background:${fgCard()};text-align:center;">
+            <div style="font-size:10px;opacity:.65;">OPENCODE</div>
+            <div style="font-size:24px;font-weight:700;color:#4ade80;margin:2px 0;">62%</div>
+            <div style="font-size:10px;opacity:.65;">reset 12d</div>
+          </div>
+          <div style="padding:10px;border-radius:11px;background:${fgCard()};text-align:center;">
+            <div style="font-size:10px;opacity:.65;">GEMINI SEM</div>
+            <div style="font-size:24px;font-weight:700;color:#fbbf24;margin:2px 0;">28%</div>
+            <div style="font-size:10px;opacity:.65;">reset 2d 6h</div>
+          </div>
+        </div>`
+      },
+      {
+        id: "editorial-clean", name: "Editorial Clean (tu original pulido)", badge: "reporte",
+        desc: "Mantiene la estética de reporte minimalista de tu cuotas-ia original pero con esquinas limpias y tipografía variable.",
+        render: () => `<div class="pv-panel" style="background:${state.previewTheme==='dark'?'rgba(20,21,26,0.92)':'rgba(255,255,255,0.96)'};color:${state.previewTheme==='dark'?'#f3f4f6':'#111827'};border:1px solid ${state.previewTheme==='dark'?'rgba(255,255,255,0.12)':'#e5e7eb'};border-radius:${currentRadius(16)}px;width:308px;padding:12px;">
+          <div style="font-size:13px;font-weight:700;">38% de la cuota mensual</div>
+          <div style="height:48px;margin:8px 0;border-bottom:1px solid rgba(128,128,128,0.2);background:linear-gradient(160deg,transparent 48%, rgba(31,138,83,0.18) 100%);position:relative;">
+            <svg width="100%" height="100%" viewBox="0 0 280 48"><polyline fill="none" stroke="#1f8a53" stroke-width="2" points="0,46 60,38 120,26 170,22"/><polyline fill="none" stroke="#c9941b" stroke-width="2" stroke-dasharray="4 3" points="170,22 280,10"/></svg>
+          </div>
+          <div style="font-size:10.5px;opacity:.7;">Al ritmo actual no alcanzás el límite antes del reset</div>
+        </div>`
+      }
+    ]
+  },
+  {
+    key: "cuotas_tray",
+    title: "8. Íconos de Cuotas IA en la bandeja",
+    sub: "Cómo preferís ver los 2 indicadores en la barra de tareas.",
+    items: [
+      { id: "ring", name: "Anillos (actual)", badge: "tuyo", desc: "Blanco para OpenCode y 4 colores de Google para Antigravity, parte gastada tenue.", render: () => `<div style="display:flex;gap:14px;align-items:center;"><span class="ring-ico" style="border:3px solid rgba(255,255,255,0.3);border-top-color:#fff;border-right-color:#fff;border-bottom-color:#fff;"></span><span class="ring-ico" style="border:3px solid #4285f4;border-right-color:#ea4335;border-bottom-color:rgba(251,188,5,0.3);border-left-color:rgba(52,168,83,0.3);"></span></div>` },
+      { id: "percent", name: "Número % directo", badge: "legible", desc: "El porcentaje que queda en número nítido (62 / 28) coloreado según nivel.", render: () => `<div style="display:flex;gap:14px;font-weight:700;font-size:15px;"><span style="color:#fff;">62</span><span style="color:#fbbf24;">28</span></div>` },
+      { id: "ring-dot", name: "Anillo + punto de ritmo", badge: "smooth", desc: "Anillo más grueso con un puntito blanco en la posición donde debería ir el tiempo transcurrido.", render: () => `<div style="display:flex;gap:14px;align-items:center;position:relative;"><span style="position:relative;display:inline-block;"><span class="ring-ico" style="border:3.5px solid rgba(255,255,255,0.28);border-top-color:#fff;border-right-color:#fff;border-bottom-color:#fff;"></span><span style="position:absolute;right:-2px;top:9px;width:4px;height:4px;border-radius:50%;background:#4ade80;"></span></span></div>` }
+    ]
+  },
+  {
+    key: "motion",
+    title: "9. Animaciones (pasá el mouse para ver)",
+    sub: "Cómo entran y salen los paneles, tooltips y el selector.",
+    items: [
+      { id: "smooth-playful", name: "Smooth Alive (con rebote sutil)", badge: "smooth", desc: "emerge (ω=24, ζ=0.78), bounce (ω=25, ζ=0.42) en play/pausa y follow (ω=22, ζ=0.82) en hovers.", render: () => `<div class="anim-demo"><div class="anim-pill anim-bounce">Smooth Alive</div></div>` },
+      { id: "smooth-calm", name: "Smooth Calm (cero rebote)", badge: "sereno", desc: "Curva (0.16, 1, 0.3, 1) y resortes críticamente amortiguados (ζ=1.0). Elegante y quieto.", render: () => `<div class="anim-demo"><div class="anim-pill anim-calm">Smooth Calm</div></div>` },
+      { id: "snappy", name: "Snappy / Instantáneo", badge: "rápido", desc: "Transiciones ultra cortas (~110 ms) para máxima respuesta.", render: () => `<div class="anim-demo"><div class="anim-pill anim-snap">Snappy</div></div>` }
+    ]
+  },
+  {
+    key: "accent",
+    title: "10. Color de acento",
+    sub: "Afecta sliders, barras, bordes activos y letra.",
+    items: [
+      { id: "wallpaper", name: "Dinámico según el fondo", badge: "smooth", desc: "Toma el color dominante de tu wallpaper (como fursonek/smooth), más carátula en media-pill.", render: () => `<div style="width:44px;height:44px;border-radius:12px;background:linear-gradient(135deg,#a78bfa,#3b82f6,#ec4899);"></div>` },
+      { id: "album-and-win", name: "Windows + Carátula", badge: "actual", desc: "Acento del sistema en Volume/Spotlight y color dominante del álbum en Media.", render: () => `<div style="width:44px;height:44px;border-radius:12px;background:#3b82f6;"></div>` },
+      { id: "emerald", name: "Esmeralda fijo", badge: "fijo", desc: "Verde menta #34d399 en toda la suite.", render: () => `<div style="width:44px;height:44px;border-radius:12px;background:#34d399;"></div>` },
+      { id: "amber", name: "Ámbar cálido", badge: "fijo", desc: "Dorado suave #fbbf24.", render: () => `<div style="width:44px;height:44px;border-radius:12px;background:#fbbf24;"></div>` },
+      { id: "rose", name: "Rosa / Coral", badge: "fijo", desc: "Coral moderno #fb7185.", render: () => `<div style="width:44px;height:44px;border-radius:12px;background:#fb7185;"></div>` }
+    ]
+  }
+];
+
+const FOLDER_OPTIONS = ["Downloads", "Documents", "Desktop", "GitHub", "Pictures", "Music", "Videos", "Home", "AppData"];
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+}
+
+function renderAll() {
+  const host = document.getElementById("sections");
+  host.innerHTML = SECTIONS.map(sec => {
+    const cards = sec.items.map(it => {
+      const sel = state.picks[sec.key] === it.id;
+      const nKey = `${sec.key}.${it.id}`;
+      const bg = sec.bgOverride || state.previewBg;
+      return `<div class="card ${sel ? "selected" : ""}" data-sec="${sec.key}" data-id="${it.id}">
+        <div class="stage ${bg} ${sec.stageClass || ""}">${it.render()}</div>
+        <div class="body">
+          <div class="head-row">
+            <span class="title">${esc(it.name)}</span>
+            <span class="badge ${it.badge === "smooth" ? "smooth" : ""}">${esc(it.badge)}</span>
+          </div>
+          <p class="desc">${esc(it.desc)}</p>
+          <textarea class="note-box" data-note="${nKey}" placeholder="Anotá algo sobre esta opción…">${esc(state.notes[nKey] || "")}</textarea>
+        </div>
+      </div>`;
+    }).join("");
+
+    let extra = "";
+    if (sec.key === "spotlight_style") {
+      extra = `<div style="margin-top:12px;"><div style="font-size:12.5px;font-weight:600;color:var(--dim);">Carpetas comunes rápidas en Spotlight:</div>
+        <div class="checks">${FOLDER_OPTIONS.map(f =>
+          `<label class="chk"><input type="checkbox" data-folder="${f}" ${state.folders.includes(f) ? "checked" : ""}/> ${f}</label>`
+        ).join("")}</div></div>`;
+    }
+
+    return `<section>
+      <h2>${sec.title}</h2>
+      <p class="sub">${sec.sub}</p>
+      <div class="grid">${cards}</div>
+      ${extra}
+      <textarea class="sec-note" data-secnote="${sec.key}" placeholder="Nota general para esta sección…">${esc(state.sectionNotes[sec.key] || "")}</textarea>
+    </section>`;
+  }).join("") + `<section>
+    <h2>Nota general / pedidos extra</h2>
+    <textarea class="sec-note" id="generalNote" placeholder="Cualquier otra cosa que quieras cambiar, sacar o agregar…">${esc(state.generalNote)}</textarea>
+  </section>`;
+
+  // Wire events
+  host.querySelectorAll(".card").forEach(el => {
+    el.addEventListener("click", e => {
+      if (e.target.tagName === "TEXTAREA") return;
+      state.picks[el.dataset.sec] = el.dataset.id;
+      renderAll();
+    });
+  });
+  host.querySelectorAll("[data-note]").forEach(el => {
+    el.addEventListener("input", () => {
+      const k = el.dataset.note;
+      if (el.value.trim()) state.notes[k] = el.value;
+      else delete state.notes[k];
+      updateJson();
+    });
+  });
+  host.querySelectorAll("[data-secnote]").forEach(el => {
+    el.addEventListener("input", () => {
+      const k = el.dataset.secnote;
+      if (el.value.trim()) state.sectionNotes[k] = el.value;
+      else delete state.sectionNotes[k];
+      updateJson();
+    });
+  });
+  host.querySelectorAll("[data-folder]").forEach(el => {
+    el.addEventListener("change", () => {
+      const f = el.dataset.folder;
+      if (el.checked && !state.folders.includes(f)) state.folders.push(f);
+      if (!el.checked) state.folders = state.folders.filter(x => x !== f);
+      updateJson();
+    });
+  });
+  const gn = document.getElementById("generalNote");
+  if (gn) gn.addEventListener("input", () => { state.generalNote = gn.value; updateJson(); });
+
+  updateJson();
+}
+
+function buildExport() {
+  const out = {
+    preview_theme: state.previewTheme,
+    opacity: Number(state.opacity.toFixed(2)),
+    picks: { ...state.picks },
+    spotlight_folders: [...state.folders],
+  };
+  if (Object.keys(state.notes).length) out.option_notes = state.notes;
+  if (Object.keys(state.sectionNotes).length) out.section_notes = state.sectionNotes;
+  if (state.generalNote.trim()) out.general_note = state.generalNote.trim();
+  return JSON.stringify(out, null, 2);
+}
+function updateJson() { document.getElementById("jsonOut").textContent = buildExport(); }
+
+document.querySelectorAll("#themeToggle button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll("#themeToggle button").forEach(x => x.classList.remove("active"));
+  b.classList.add("active");
+  state.previewTheme = b.dataset.theme;
+  renderAll();
+}));
+document.querySelectorAll("#bgToggle button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll("#bgToggle button").forEach(x => x.classList.remove("active"));
+  b.classList.add("active");
+  state.previewBg = b.dataset.bg;
+  renderAll();
+}));
+const opSlider = document.getElementById("opSlider");
+opSlider.addEventListener("input", () => {
+  state.opacity = Number(opSlider.value) / 100;
+  document.getElementById("opVal").textContent = opSlider.value + "%";
+  renderAll();
+});
+document.getElementById("copyBtn").addEventListener("click", async () => {
+  await navigator.clipboard.writeText(buildExport());
+  const msg = document.getElementById("copiedMsg");
+  msg.classList.add("show");
+  setTimeout(() => msg.classList.remove("show"), 2000);
+});
+document.getElementById("dlBtn").addEventListener("click", () => {
+  const blob = new Blob([buildExport()], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "plasma-style-config.json";
+  a.click();
+});
+document.getElementById("resetBtn").addEventListener("click", () => {
+  state.notes = {}; state.sectionNotes = {}; state.generalNote = "";
+  state.opacity = 0.68; opSlider.value = 68; document.getElementById("opVal").textContent = "68%";
+  renderAll();
+});
+
+renderAll();
+</script>
+</body>
+</html>

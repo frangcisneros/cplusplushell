@@ -1,0 +1,86 @@
+# Design Decisions & User Invariants
+
+Este documento preserva **todas las decisiones de diseño e invariantes** pedidas explícitamente por el usuario para que ningún cambio futuro las rompa ni las revierta.
+
+---
+
+## 1. Arquitectura general
+- **4 módulos standalone nativos C++20** (sin Electron, sin navegador, sin Cargo/Rust):
+  - `spotlight.exe` — lanzador (`Win`), apps, carpetas comunes, ajustes, calculadora, sistema y búsqueda Everything.
+  - `volume-pill.exe` — control de volumen maestro, mixer por app, brillo DDC/CI, selector/conexión Bluetooth y ventana OSD (`F8` / Caps/Num/Scroll Lock).
+  - `media-pill.exe` — widget de taskbar + visor emergente + FFT WASAPI + letras sincronizadas LRCLIB.
+  - `cuotas-ia.exe` — 2 íconos de anillo en bandeja del sistema (OpenCode Go + Antigravity), migrado del repo separado `cuotas-ia` (el cual ya fue eliminado).
+- **Build & deploy**: `build.ps1` compila los 4 en `dist/`; `scripts/install.ps1` instala en `%LOCALAPPDATA%\Programs\PlasmaAudioPill\`, limpia instalaciones legacy y los registra en `HKCU\...\Run`.
+
+---
+
+## 2. Estilo visual (elegido vía selector HTML)
+- **Material**: `obsidian-flat` — superficie sólida nítida (`#141519` en oscuro / `#FFFFFF` en claro), borde hairline de 1 px (`RIM_DARK = 0.13`, `RIM_LIGHT = 0.12`), **`apply_acrylic(..., 0)`** (sin ruido ni doble borde).
+- **Esquinas**: `win11-8` — `R_CARD = 8.0f`, `R_ITEM = 6.0f`, `R_MEDIA = 6.0f`, `R_THUMB = 5.0f`, coincidiendo **1:1** con `DWMWCP_ROUND` de Windows 11 para evitar puntas redondeadas dobles.
+- **Animaciones**: `smooth-playful` inspirado en `fursonek/smooth`:
+  - Curvas `ease_fluent_in(0.16, 1.0, 0.3, 1.0)` y `ease_fluent_out(0.4, 0.0, 0.85, 1.0)`.
+  - Presets de resorte: `follow`, `emerge`, `sink`, `bounce`, `verse`, `feedback`.
+  - **Excepción intencional en `spotlight`**: `g_height` y `g_res_fade` usan resorte críticamente amortiguado (`omega = 26, zeta = 1.0`) y `open_dur = 0.16 s` para que altura, fade y resultados se muevan **en perfecta sincronía** sin desfase ni rebote.
+- **Color de acento compartido desde la carátula**:
+  - `media-pill` persiste el último color dominante extraído en `%APPDATA%\PlasmaAudioPill\accent.txt` (`#RRGGBB`).
+  - Los 4 módulos leen `accent.txt` (caché por `mtime`), conservan siempre el último color aunque se pause o reinicie, y solo caen al acento de Windows si `accent.txt` aún no existe.
+  - **No** se modifica `HKCU\...\DWM\AccentColor` para evitar flicker global en Explorer/Chrome.
+
+---
+
+## 3. `media-pill`
+- **No abrir automáticamente el visor** al presionar `VK_MEDIA_PLAY_PAUSE`, `VK_MEDIA_NEXT_TRACK` o `VK_MEDIA_PREV_TRACK` ni al cambiar/pausar canción.
+- **Abrir el visor SOLO** al hacer clic en la pill de media (o `Ctrl+Alt+M`).
+- **Posición del visor**: centrado horizontalmente **arriba de la pill de media** (10 px sobre la taskbar; o debajo si la taskbar está arriba).
+- **Estilo del visor**: `cover-bleed` — carátula difuminada/velada cubriendo toda la tarjeta con gradiente oscuro de lectura, texto blanco de alto contraste, botón Play/Pause en cápsula, barra de progreso y timestamps tabulares en color de la carátula.
+- **Letras sincronizadas (`.lrc` vía `lrclib.net`)**:
+  - **Ubicación**: **a la izquierda de la portada**, dentro de la pill de la taskbar (`align = trailing`).
+  - **Sin ícono `♪`**: solo texto limpio.
+  - **Priorizar 2 renglones**: caja fija compacta (`LYR_BOX_W = 176 px`, `TB_H = 44 px`) con `text_wrap` para que frases largas bajen a 2 renglones sin invadir la taskbar.
+  - **Cero parpadeo y cero salto**: el ancho de la pill de taskbar es **constante** mientras haya un reproductor activo (`compute_tb_width(snap.available)`), con el bloque visual **anclado a la derecha** y `cur_tw` animado suavemente con `Spring::follow` (`38..340 px`). Así:
+    - Los títulos largos (`TB_TEXT_W = 340 px`) se ven completos sin cortarse.
+    - Los títulos cortos (ej. *Trigal / Sandro*) no dejan hueco muerto contra la wave.
+    - Al cambiar de canción o llegar la primera letra, `SetWindowPos` y `resize()` no se disparan (**0 px de jitter**).
+    - Render a refresco nativo del monitor (`ui::refresh_interval_ms()`), caché de `measure()`, y `WICBitmapInterpolationModeNearestNeighbor` para extraer el color promedio 20×20 sin stutter.
+    - **Crossfade de portada** (`prev_art_bmp` → `art_bmp`) y transición suave de color de acento (`g_tb_ac_*`).
+  - **Nitidez**: coordenadas alineadas a píxel entero (`floorf()`), sin desplazamiento fraccional vertical en la letra de la taskbar.
+  - **Anti-rewind GSMTC**: si el reproductor (ej. Spotifast) repite el mismo `Position` / `LastUpdatedTime` mientras reproduce, se mantiene la extrapolación monotónica local. También se compensa el tiempo transcurrido desde `tl.LastUpdatedTime()` y se re-consulta LRCLIB cuando llega la duración real.
+- **Portadas al cambiar rápido de canción**:
+  - Hash de bytes (`hash_bytes`) + comparación con `props.AlbumTitle()`: si es otro álbum y el reproductor todavía sirve los bytes de la portada anterior, se **ignora y reintenta cada 220 ms** (hasta ~3,5 s) mientras se mantiene la portada anterior con crossfade limpio hasta que llega la nueva.
+- **Visualizador FFT WASAPI**:
+  - Re-enlaza automáticamente al cambiar dispositivo de salida (`IMMNotificationClient::OnDefaultDeviceChanged` o `AUDCLNT_E_DEVICE_INVALIDATED`).
+  - Soporta `WAVE_FORMAT_EXTENSIBLE` (float32, PCM 16/24/32-bit).
+  - Mejoras de `smooth`: downmix ignorando canales mudos (auriculares 7.1), normalización en dB por banda (`SPAN = 22 dB`, `FAINT = -38 dB`, 80% propio + 20% global) y follow-the-audio-output (`IAudioMeterInformation::GetPeakValue()`).
+- **Multi-reproductor**: botón switcher cuando hay más de una sesión GSMTC activa y respeto por `can_prev` / `can_next` / `can_seek`.
+- **Fullscreen**: se oculta la pill y se pausa la FFT durante apps/juegos en pantalla completa en el mismo monitor.
+
+---
+
+## 4. `volume-pill` + OSD (`F8` / Lock Keys)
+- **Estilo master row**: `block-meter` (Liquid Fill Meter) — el fondo entero de la barra de `48 px` se llena desde la izquierda con el color de acento de la carátula, recortado con `PushAxisAlignedClip` a `[0, fill_w]` (esquinas izquierdas 8 px exactas, borde derecho recto, **sin línea vertical extra**).
+- **Sin sonido de feedback al ajustar volumen** (explícitamente excluido: no `chime()`).
+- **Detección exacta de auriculares vs parlantes**: `PKEY_AudioEndpoint_FormFactor` (`3` = Headphones, `5` = Headset).
+- **Aviso OSD en `F8` (SoundSwitch) / cambio externo de salida**:
+  - Texto corto: **`Headphones`** / **`Speakers`** / **`Bluetooth`** (no nombres largos).
+  - Escucha `IMMNotificationClient::OnDefaultDeviceChanged` (no compite por el hotkey `F8` con SoundSwitch) y re-enlaza automáticamente el volumen maestro.
+  - No duplica el aviso cuando el cambio se hace desde el menú expandido de `volume-pill`.
+- **Avisos OSD de teclas de bloqueo** (restaurados tras la migración de Rust):
+  - `Caps Lock On/Off`, `Num Lock On/Off`, `Scroll Lock On/Off`, con ícono de candado cerrado/abierto (`icon_lock_state`) y barra inferior animada.
+- **Bluetooth**: lista también headsets BT emparejados desconectados y permite conectar/desconectar vía `IDeviceTopology` + `IKsControl::KsProperty` (`KSPROPERTY_ONESHOT_RECONNECT` / `DISCONNECT`).
+
+---
+
+## 5. `spotlight`
+- **Carpetas comunes rápidas** (las 9 elegidas): `Downloads`, `Documents`, `Desktop`, `GitHub`, `Pictures`, `Videos`, `Music`, `Home`, `AppData` — con alias en español e inglés y chip **`Carpeta`**.
+- **Búsqueda instantánea de archivos** vía **Everything IPC** (`WM_COPYDATA` `QUERY2W`) en **hilo asíncrono** (`ev_worker` + `WM_USER+43`) para no trabar frames ni tipeo. Chip **`Archivo`** y menú contextual **“Open file location”**.
+- **Transiciones sincronizadas**: altura y fade comparten resorte críticamente amortiguado (`omega = 26`), sin rebote ni desfase.
+
+---
+
+## 6. `cuotas-ia`
+- **Compatibilidad de datos**: reutiliza `%APPDATA%\cuotas-ia-bar\config.json` y `%USERPROFILE%\.local\state\cuotas-ia\history.db` vía `winsqlite3.dll` del sistema (sin SQLite embebido).
+- **Íconos de bandeja**: `ring` (blanco para OpenCode Go, 4 colores de Google para Antigravity, parte gastada tenue).
+- **Estilo del popover**: `editorial-clean`, `POP_W = 480`, `POP_H = 648` (sin solapamiento del footer con los 7 slots).
+- **Catálogo**: 3 de OpenCode Go (`5 horas`, `semanal`, `mensual`) + 4 de Antigravity (`gemini · semanal`, `gemini · 5 h`, `claude & gpt · sem`, `claude & gpt · 5 h`).
+- **Mejoras de `smooth`**: guard de 5% transcurrido antes de predecir agotamiento, marca vertical de tiempo transcurrido (`gone`) en cada barra del selector, y alertas únicas `turn()` (≥ 90% usado o renovado).
+- **Optimización**: `agy.exe` solo se ejecuta si hay un slot `ag-*` seleccionado.

@@ -9,6 +9,8 @@
 #include <wincodec.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <shobjidl.h>
+#include <commoncontrols.h>
 #include <mmsystem.h>
 #include <math.h>
 #include <stdint.h>
@@ -27,59 +29,261 @@ namespace ds {
     static constexpr float SP_LG = 16.0f;
     static constexpr float SP_XL = 20.0f;
 
-    static constexpr float R_CARD = 10.0f;   // Outer floating panel radius
+    static constexpr float R_CARD = 8.0f;    // Matches Win11 DWMWCP_ROUND (8px) 1:1 — zero corner artifacts
     static constexpr float R_ITEM = 6.0f;    // Row / button / hover pill (concentric inner)
     static constexpr float R_MEDIA = 6.0f;   // Popup cover art
     static constexpr float R_THUMB = 5.0f;   // Taskbar 32x32 cover art
 
     static constexpr float BORDER_W = 1.0f;
-    static constexpr float RIM_DARK = 0.12f;
-    static constexpr float RIM_LIGHT = 0.09f;
+    static constexpr float RIM_DARK = 0.13f;
+    static constexpr float RIM_LIGHT = 0.12f;
     static constexpr float DIVIDER_A = 0.09f;
     static constexpr float HOVER_DARK = 0.09f;
-    static constexpr float HOVER_LIGHT = 0.06f;
-    static constexpr float SEL_DARK = 0.11f;
-    static constexpr float SEL_LIGHT = 0.07f;
+    static constexpr float HOVER_LIGHT = 0.055f;
+    static constexpr float SEL_DARK = 0.12f;
+    static constexpr float SEL_LIGHT = 0.065f;
     static constexpr float TRACK_A = 0.20f;
-    static constexpr float GLASS_DARK = 0.76f;
-    static constexpr float GLASS_LIGHT = 0.80f;
+    static constexpr float GLASS_DARK = 0.99f;  // obsidian-flat
+    static constexpr float GLASS_LIGHT = 0.99f; // paper-flat
 }
 
-// ---------- Damped harmonic oscillator spring (60/120/144Hz smooth) ----------
+// ---------- High-resolution monotonic clock & monitor refresh timing ----------
+inline double now_sec() {
+    static LARGE_INTEGER freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)freq.QuadPart;
+}
+
+inline UINT refresh_interval_ms() {
+    DWM_TIMING_INFO ti{};
+    ti.cbSize = sizeof(ti);
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) &&
+        ti.rateRefresh.uiNumerator > 0 && ti.rateRefresh.uiDenominator > 0) {
+        double hz = (double)ti.rateRefresh.uiNumerator / (double)ti.rateRefresh.uiDenominator;
+        if (hz >= 30.0 && hz <= 500.0) {
+            return (UINT)std::clamp((int)lround(1000.0 / hz), 4, 16);
+        }
+    }
+    return 8;
+}
+
+// ---------- Fluent 2 cubic-bezier easing (exact Windows 11 native curves) ----------
+inline float cubic_bezier(float t, float p1x, float p1y, float p2x, float p2y) {
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    // Newton-Raphson solve for curve parameter u where Bx(u) == t.
+    float u = t;
+    for (int i = 0; i < 6; ++i) {
+        float iu = 1.0f - u;
+        float x = 3.0f * iu * iu * u * p1x + 3.0f * iu * u * u * p2x + u * u * u - t;
+        float dx = 3.0f * iu * iu * p1x + 6.0f * iu * u * (p2x - p1x) + 3.0f * u * u * (1.0f - p2x);
+        if (fabsf(dx) < 1e-5f) break;
+        u = std::clamp(u - x / dx, 0.0f, 1.0f);
+    }
+    float iu = 1.0f - u;
+    return 3.0f * iu * iu * u * p1y + 3.0f * iu * u * u * p2y + u * u * u;
+}
+
+// Smooth motion easing curves (ported from fursonek/smooth: quick start, long soft landing; late fade-out).
+inline float ease_fluent_in(float t) { return cubic_bezier(t, 0.16f, 1.0f, 0.3f, 1.0f); }
+inline float ease_fluent_out(float t) { return cubic_bezier(t, 0.4f, 0.0f, 0.85f, 1.0f); }
+
+// Smooth open/close transition driver.
+struct FluentTransition {
+    bool opening = false;
+    bool active = false;
+    float progress = 0.0f;   // 0 = hidden, 1 = fully shown
+    float start_p = 0.0f;
+    double start_t = 0.0;
+    double open_dur = 0.22;
+    double close_dur = 0.16;
+
+    void snap(float v) {
+        progress = std::clamp(v, 0.0f, 1.0f);
+        start_p = progress;
+        active = false;
+        opening = (progress >= 0.5f);
+    }
+    void open(double now) {
+        if (active && opening) return;
+        if (!active && progress >= 0.999f) return;
+        start_p = progress;
+        start_t = now;
+        opening = true;
+        active = true;
+    }
+    void close(double now) {
+        if (active && !opening) return;
+        if (!active && progress <= 0.001f) return;
+        start_p = progress;
+        start_t = now;
+        opening = false;
+        active = true;
+    }
+    bool step(double now) {
+        if (!active) return false;
+        double dur = opening ? open_dur : close_dur;
+        float raw = std::clamp((float)((now - start_t) / dur), 0.0f, 1.0f);
+        if (opening) {
+            float e = ease_fluent_in(raw);
+            progress = start_p + (1.0f - start_p) * e;
+        } else {
+            float e = ease_fluent_out(raw);
+            progress = start_p * (1.0f - e);
+        }
+        if (raw >= 1.0f) {
+            progress = opening ? 1.0f : 0.0f;
+            active = false;
+            return false;
+        }
+        return true;
+    }
+};
+
+// ---------- Closed-form damped harmonic oscillator spring (frame-rate independent) ----------
 struct Spring {
     float value = 0.0f;
     float target = 0.0f;
     float velocity = 0.0f;
     float stiffness = 360.0f;
-    float damping = 30.0f;
+    float damping = 38.0f; // Default critically damped (zero overshoot)
 
     Spring() = default;
     Spring(float init, float k, float c) : value(init), target(init), stiffness(k), damping(c) {}
 
+    // Factory for a critically damped spring (zeta = 1.0) settling cleanly without overshoot.
+    static Spring critical(float init, float omega) {
+        return Spring(init, omega * omega, 2.0f * omega);
+    }
+    // Smooth motion tokens (ported from fursonek/smooth crates/motion/src/lib.rs).
+    static Spring omega_zeta(float init, float omega, float zeta) {
+        return Spring(init, omega * omega, 2.0f * zeta * omega);
+    }
+    static Spring follow(float init)   { return omega_zeta(init, 22.0f, 0.82f); }
+    static Spring emerge(float init)   { return omega_zeta(init, 24.0f, 0.78f); }
+    static Spring sink(float init)     { return omega_zeta(init, 18.0f, 1.00f); }
+    static Spring bounce(float init)   { return omega_zeta(init, 25.0f, 0.42f); }
+    static Spring verse(float init)    { return omega_zeta(init, 11.0f, 0.85f); }
+    static Spring feedback(float init) { return omega_zeta(init, 32.0f, 1.00f); }
+
     void snap(float v) { value = target = v; velocity = 0.0f; }
 
     bool step(float dt_raw, float eps_v = 0.05f, float eps_vel = 0.05f) {
-        float dt = std::clamp(dt_raw, 0.001f, 0.032f);
-        float h = dt * 0.5f;
-        for (int i = 0; i < 2; ++i) {
-            float f = -stiffness * (value - target) - damping * velocity;
-            velocity += f * h;
-            value += velocity * h;
-        }
-        if (fabsf(value - target) < eps_v && fabsf(velocity) < eps_vel) {
+        float dt = std::clamp(dt_raw, 0.0005f, 0.050f);
+        float a = value - target;
+        float v0 = velocity;
+        if (fabsf(a) < eps_v && fabsf(v0) < eps_vel) {
             value = target;
             velocity = 0.0f;
             return false;
         }
+        float w = sqrtf(std::max(1.0f, stiffness));
+        float z = damping / (2.0f * w);
+        float nx = target, nv = 0.0f;
+        if (fabsf(z - 1.0f) < 0.02f) {
+            // Critically damped closed form: (a + b*t) * e^(-w*t)
+            float b = v0 + w * a;
+            float e = expf(-w * dt);
+            nx = target + (a + b * dt) * e;
+            nv = (b - w * (a + b * dt)) * e;
+        } else if (z < 1.0f) {
+            // Underdamped closed form
+            float sigma = z * w;
+            float wd = w * sqrtf(1.0f - z * z);
+            float b = (v0 + sigma * a) / wd;
+            float e = expf(-sigma * dt);
+            float c = cosf(wd * dt), s = sinf(wd * dt);
+            nx = target + e * (a * c + b * s);
+            nv = e * ((b * wd - sigma * a) * c - (a * wd + sigma * b) * s);
+        } else {
+            // Overdamped closed form (rationalized for numerical stability)
+            float root = sqrtf(z * z - 1.0f);
+            float r_fast = -w * (z + root);
+            float r_slow = -w / (z + root);
+            float denom = r_slow - r_fast;
+            float c_slow = (v0 - r_fast * a) / denom;
+            float c_fast = a - c_slow;
+            float es = expf(r_slow * dt), ef = expf(r_fast * dt);
+            nx = target + c_slow * es + c_fast * ef;
+            nv = c_slow * r_slow * es + c_fast * r_fast * ef;
+        }
+        if (!isfinite(nx) || !isfinite(nv) || (fabsf(nx - target) < eps_v && fabsf(nv) < eps_vel)) {
+            value = target;
+            velocity = 0.0f;
+            return false;
+        }
+        value = nx;
+        velocity = nv;
         return true;
     }
 
-    bool step_norm(float dt_raw) { return step(dt_raw, 0.002f, 0.005f); }
+    bool step_norm(float dt_raw) { return step(dt_raw, 0.0015f, 0.004f); }
 };
 
-// ---------- Theme & Windows accent ----------
+// ---------- Shared persisted album-art accent (%APPDATA%\PlasmaAudioPill\accent.txt) ----------
+inline std::wstring shared_accent_path() {
+    wchar_t ad[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH) == 0) return {};
+    std::wstring dir = std::wstring(ad) + L"\\PlasmaAudioPill";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\accent.txt";
+}
+
+inline void save_shared_accent(float r, float g, float b) {
+    static int s_last_rgb = -1;
+    auto q = [](float v) { return std::clamp((int)lroundf(v * 255.0f), 0, 255); };
+    int ir = q(r), ig = q(g), ib = q(b);
+    int packed = (ir << 16) | (ig << 8) | ib;
+    if (packed == s_last_rgb) return;
+    std::wstring path = shared_accent_path();
+    if (path.empty()) return;
+    char buf[16];
+    int len = sprintf_s(buf, "#%02X%02X%02X\n", ir, ig, ib);
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(hf, buf, (DWORD)len, &wr, nullptr);
+        CloseHandle(hf);
+        s_last_rgb = packed;
+    }
+}
+
+inline bool load_shared_accent(float &out_r, float &out_g, float &out_b) {
+    static FILETIME s_ft{};
+    static bool s_have = false;
+    static float s_r = 0.0f, s_g = 0.47f, s_b = 0.83f;
+    std::wstring path = shared_accent_path();
+    if (path.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    if (!s_have || fad.ftLastWriteTime.dwLowDateTime != s_ft.dwLowDateTime || fad.ftLastWriteTime.dwHighDateTime != s_ft.dwHighDateTime) {
+        HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return false;
+        char buf[32]{};
+        DWORD rd = 0;
+        ReadFile(hf, buf, sizeof(buf) - 1, &rd, nullptr);
+        CloseHandle(hf);
+        unsigned ir = 0, ig = 0, ib = 0;
+        if (sscanf_s(buf, "#%02x%02x%02x", &ir, &ig, &ib) == 3 || sscanf_s(buf, "#%02X%02X%02X", &ir, &ig, &ib) == 3) {
+            s_r = ir / 255.0f; s_g = ig / 255.0f; s_b = ib / 255.0f;
+            s_ft = fad.ftLastWriteTime;
+            s_have = true;
+        }
+    }
+    if (!s_have) return false;
+    out_r = s_r; out_g = s_g; out_b = s_b;
+    return true;
+}
+
+// ---------- Theme & dynamic album-art accent (fallback: Windows accent) ----------
 struct Theme {
     bool dark = true;
+    bool taskbar_dark = true;
     float ar = 0.0f, ag = 0.47f, ab = 0.83f;
 
     void refresh() {
@@ -91,16 +295,36 @@ struct Theme {
         }
         val = 0; sz = 4;
         if (RegGetValueW(HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
+            taskbar_dark = (val == 0);
+        } else {
+            taskbar_dark = dark;
+        }
+        val = 0; sz = 4;
+        if (RegGetValueW(HKEY_CURRENT_USER,
                 L"Software\\Microsoft\\Windows\\DWM",
                 L"AccentColor", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS && val != 0) {
             ar = (val & 0xFF) / 255.0f;
             ag = ((val >> 8) & 0xFF) / 255.0f;
             ab = ((val >> 16) & 0xFF) / 255.0f;
         }
+        // Override with last extracted album-art accent color (shared across all 4 modules!)
+        float sr = 0, sg = 0, sb = 0;
+        if (load_shared_accent(sr, sg, sb)) {
+            float lum = 0.299f * sr + 0.587f * sg + 0.114f * sb;
+            if (!dark && lum > 0.68f) { sr *= 0.62f; sg *= 0.62f; sb *= 0.62f; }
+            else if (dark && lum < 0.30f) {
+                sr = std::min(1.0f, sr * 1.45f + 0.14f);
+                sg = std::min(1.0f, sg * 1.45f + 0.14f);
+                sb = std::min(1.0f, sb * 1.45f + 0.14f);
+            }
+            ar = sr; ag = sg; ab = sb;
+        }
     }
 
     float fg() const { return dark ? 1.0f : 0.08f; }
-    float sec_a() const { return dark ? 0.56f : 0.52f; }
+    float sec_a() const { return dark ? 0.60f : 0.54f; }
 };
 
 // ---------- DWM / Windows 11 Acrylic & Corners ----------
@@ -191,6 +415,8 @@ struct Surface {
     std::unordered_map<uint64_t, IDWriteTextFormat *> fmts;
     std::unordered_map<std::wstring, ID2D1Bitmap *> icons;
     ID2D1Bitmap *art_bmp = nullptr;
+    ID2D1Bitmap *prev_art_bmp = nullptr;
+    float art_fade = 1.0f;
     uint64_t art_key = 0;
     float dom_r = 0.40f, dom_g = 0.55f, dom_b = 0.90f;
     bool has_dom = false;
@@ -219,8 +445,10 @@ struct Surface {
     }
 
     void close_rt() {
+        if (prev_art_bmp) { prev_art_bmp->Release(); prev_art_bmp = nullptr; }
         if (art_bmp) { art_bmp->Release(); art_bmp = nullptr; }
         art_key = 0;
+        art_fade = 1.0f;
         for (auto &kv : icons) if (kv.second) kv.second->Release();
         icons.clear();
         if (brush) { brush->Release(); brush = nullptr; }
@@ -264,6 +492,37 @@ struct Surface {
         col(r, g, b, a);
         if (rad <= 0.0f) rt->DrawRectangle(D2D1::RectF(x, y, x + rw, y + rh), brush, sw);
         else rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + rw, y + rh), rad, rad), brush, sw);
+    }
+    void fill_round_grad_v(float x, float y, float rw, float rh, float rad,
+                           float r0, float g0, float b0, float a0,
+                           float r1, float g1, float b1, float a1) {
+        if (!rt || rw <= 0 || rh <= 0) return;
+        D2D1_GRADIENT_STOP stops[2] = {
+            { 0.0f, D2D1::ColorF(r0, g0, b0, a0) },
+            { 1.0f, D2D1::ColorF(r1, g1, b1, a1) }
+        };
+        ID2D1GradientStopCollection *sc = nullptr;
+        if (FAILED(rt->CreateGradientStopCollection(stops, 2, &sc)) || !sc) return;
+        ID2D1LinearGradientBrush *lb = nullptr;
+        if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y), D2D1::Point2F(x, y + rh)),
+                sc, &lb)) && lb) {
+            if (rad <= 0.0f) rt->FillRectangle(D2D1::RectF(x, y, x + rw, y + rh), lb);
+            else rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + rw, y + rh), rad, rad), lb);
+            lb->Release();
+        }
+        sc->Release();
+    }
+    // Obsidian / Paper Flat panel (crisp opaque surface matching user selection + Win11 8px corners).
+    void glass_panel(float x, float y, float rw, float rh, float rad, bool dark) {
+        if (!rt || rw <= 0 || rh <= 0) return;
+        if (dark) fill_round(x, y, rw, rh, rad, 0x14/255.f, 0x15/255.f, 0x19/255.f, 1.0f);
+        else      fill_round(x, y, rw, rh, rad, 1.0f, 1.0f, 1.0f, 1.0f);
+    }
+    void glass_rim(float x, float y, float rw, float rh, float rad, bool dark) {
+        if (!rt || rw <= 0 || rh <= 0) return;
+        float fg = dark ? 1.0f : 0.0f;
+        stroke_round(x + 0.5f, y + 0.5f, rw - 1.0f, rh - 1.0f, rad, ds::BORDER_W, fg, fg, fg, dark ? ds::RIM_DARK : ds::RIM_LIGHT);
     }
     void fill_circle(float cx, float cy, float rad, float r, float g, float b, float a) {
         if (rad <= 0 || a <= 0.002f) return;
@@ -350,12 +609,63 @@ struct Surface {
         rt->DrawText(s.c_str(), (UINT32)s.size(), f, D2D1::RectF(x, y, x + rw, y + rh), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
+    // Multi-line word-wrapped text with crisp tight line spacing & ellipsis on overflow.
+    void text_wrap(const std::wstring &s, float x, float y, float rw, float rh, float size, int weight, int align, float line_h, float r, float g, float b, float a) {
+        if (s.empty() || rw <= 0 || rh <= 0 || a <= 0.002f || !rt) return;
+        auto *f = fmt(size, weight, align);
+        if (!f) return;
+        IDWriteTextLayout *layout = nullptr;
+        if (FAILED(eng->dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, rw, rh, &layout)) || !layout) return;
+        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        layout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, line_h * 0.80f);
+        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        layout->SetTextAlignment(align == 1 ? DWRITE_TEXT_ALIGNMENT_CENTER : (align == 2 ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING));
+        IDWriteInlineObject *trim = nullptr;
+        if (SUCCEEDED(eng->dw->CreateEllipsisTrimmingSign(f, &trim)) && trim) {
+            DWRITE_TRIMMING tr = { DWRITE_TRIMMING_GRANULARITY_WORD, 0, 0 };
+            layout->SetTrimming(&tr, trim);
+            trim->Release();
+        }
+        col(r, g, b, a);
+        rt->DrawTextLayout(D2D1::Point2F(floorf(x), floorf(y)), layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        layout->Release();
+    }
+
     void text_display(const std::wstring &s, float x, float y, float rw, float rh, float size, int weight, int align, float r, float g, float b, float a) {
         if (s.empty() || rw <= 0 || rh <= 0 || a <= 0.002f) return;
         auto *f = fmt_display(size, weight, align);
         if (!f) return;
         col(r, g, b, a);
         rt->DrawText(s.c_str(), (UINT32)s.size(), f, D2D1::RectF(x, y, x + rw, y + rh), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
+    // Draws text with matched characters (64-bit mask) highlighted in bold + accent color.
+    void text_highlight(const std::wstring &s, uint64_t hl_mask, float x, float y, float rw, float rh,
+                        float size, int weight, int align,
+                        float r, float g, float b, float a,
+                        float hr, float hg, float hb, float ha) {
+        if (s.empty() || rw <= 0 || rh <= 0 || a <= 0.002f) return;
+        if (hl_mask == 0) { text(s, x, y, rw, rh, size, weight, align, r, g, b, a); return; }
+        auto *f = fmt(size, weight, align);
+        if (!f) return;
+        IDWriteTextLayout *layout = nullptr;
+        if (FAILED(eng->dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, rw, rh, &layout)) || !layout) return;
+        ID2D1SolidColorBrush *hbrush = nullptr;
+        rt->CreateSolidColorBrush(D2D1::ColorF(hr, hg, hb, ha), &hbrush);
+        UINT32 n = std::min<UINT32>((UINT32)s.size(), 64u);
+        UINT32 i = 0;
+        while (i < n) {
+            if (((hl_mask >> i) & 1ULL) == 0) { ++i; continue; }
+            UINT32 st = i;
+            while (i < n && ((hl_mask >> i) & 1ULL) != 0) ++i;
+            DWRITE_TEXT_RANGE rng = { st, i - st };
+            layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, rng);
+            if (hbrush) layout->SetDrawingEffect(hbrush, rng);
+        }
+        col(r, g, b, a);
+        rt->DrawTextLayout(D2D1::Point2F(x, y), layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (hbrush) hbrush->Release();
+        layout->Release();
     }
 
     void text_tabular(const std::wstring &s, float x, float y, float rw, float rh, float size, int weight, int align, float r, float g, float b, float a) {
@@ -412,6 +722,69 @@ struct Surface {
         return true;
     }
 
+    static bool resolve_lnk_icon(const std::wstring &lnk, std::wstring &out_path, int &out_idx) {
+        out_path.clear(); out_idx = 0;
+        IShellLinkW *sl = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sl))) || !sl) return false;
+        IPersistFile *pf = nullptr;
+        bool ok = false;
+        if (SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&pf))) && pf) {
+            if (SUCCEEDED(pf->Load(lnk.c_str(), STGM_READ))) {
+                wchar_t icon_loc[MAX_PATH]{};
+                int idx = 0;
+                if (SUCCEEDED(sl->GetIconLocation(icon_loc, MAX_PATH, &idx)) && icon_loc[0]) {
+                    wchar_t exp[MAX_PATH]{};
+                    ExpandEnvironmentStringsW(icon_loc, exp, MAX_PATH);
+                    out_path = exp; out_idx = idx; ok = true;
+                } else {
+                    wchar_t tgt[MAX_PATH]{};
+                    if (SUCCEEDED(sl->GetPath(tgt, MAX_PATH, nullptr, SLGP_UNCPRIORITY)) && tgt[0]) {
+                        wchar_t exp[MAX_PATH]{};
+                        ExpandEnvironmentStringsW(tgt, exp, MAX_PATH);
+                        out_path = exp; out_idx = 0; ok = true;
+                    }
+                }
+            }
+            pf->Release();
+        }
+        sl->Release();
+        return ok;
+    }
+
+    ID2D1Bitmap *bitmap_from_hicon(HICON hIcon) {
+        ID2D1Bitmap *bmp = nullptr;
+        if (!hIcon) return nullptr;
+        IWICBitmap *wb = nullptr;
+        if (SUCCEEDED(eng->wic->CreateBitmapFromHICON(hIcon, &wb)) && wb) {
+            IWICFormatConverter *cv = nullptr;
+            if (SUCCEEDED(eng->wic->CreateFormatConverter(&cv)) && cv) {
+                if (SUCCEEDED(cv->Initialize(wb, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
+                    rt->CreateBitmapFromWicBitmap(cv, nullptr, &bmp);
+                }
+                cv->Release();
+            }
+            wb->Release();
+        }
+        return bmp;
+    }
+
+    ID2D1Bitmap *bitmap_from_hbitmap(HBITMAP hbm) {
+        ID2D1Bitmap *bmp = nullptr;
+        if (!hbm) return nullptr;
+        IWICBitmap *wb = nullptr;
+        if (SUCCEEDED(eng->wic->CreateBitmapFromHBITMAP(hbm, nullptr, WICBitmapUsePremultipliedAlpha, &wb)) && wb) {
+            IWICFormatConverter *cv = nullptr;
+            if (SUCCEEDED(eng->wic->CreateFormatConverter(&cv)) && cv) {
+                if (SUCCEEDED(cv->Initialize(wb, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
+                    rt->CreateBitmapFromWicBitmap(cv, nullptr, &bmp);
+                }
+                cv->Release();
+            }
+            wb->Release();
+        }
+        return bmp;
+    }
+
     bool draw_icon(const std::wstring &path, float x, float y, float sz, float a = 1.0f) {
         if (path.empty() || !rt || a <= 0.01f) return false;
         ID2D1Bitmap *bmp = nullptr;
@@ -419,20 +792,58 @@ struct Surface {
         if (it != icons.end()) {
             bmp = it->second;
         } else {
-            SHFILEINFOW sfi = {};
-            if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
-                IWICBitmap *wb = nullptr;
-                if (SUCCEEDED(eng->wic->CreateBitmapFromHICON(sfi.hIcon, &wb)) && wb) {
-                    IWICFormatConverter *cv = nullptr;
-                    if (SUCCEEDED(eng->wic->CreateFormatConverter(&cv)) && cv) {
-                        if (SUCCEEDED(cv->Initialize(wb, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
-                            rt->CreateBitmapFromWicBitmap(cv, nullptr, &bmp);
-                        }
-                        cv->Release();
+            // 1. Packaged UWP / Store app: shell:AppsFolder\<AUMID> (no shortcut arrow).
+            if (path.rfind(L"shell:", 0) == 0) {
+                IShellItemImageFactory *fac = nullptr;
+                if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&fac))) && fac) {
+                    HBITMAP hbm = nullptr;
+                    SIZE req = { 64, 64 };
+                    if (SUCCEEDED(fac->GetImage(req, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbm)) && hbm) {
+                        bmp = bitmap_from_hbitmap(hbm);
+                        DeleteObject(hbm);
                     }
-                    wb->Release();
+                    fac->Release();
                 }
-                DestroyIcon(sfi.hIcon);
+            } else {
+                // 2. For .lnk shortcuts, resolve target/icon location so Explorer never stamps the shortcut arrow badge.
+                std::wstring target = path;
+                int icon_idx = 0;
+                bool is_lnk = (path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".lnk") == 0);
+                if (is_lnk) {
+                    std::wstring resolved;
+                    if (resolve_lnk_icon(path, resolved, icon_idx) && !resolved.empty()) {
+                        target = resolved;
+                    }
+                }
+                HICON hIcon = nullptr;
+                if (is_lnk && icon_idx != 0) {
+                    ExtractIconExW(target.c_str(), icon_idx, &hIcon, nullptr, 1);
+                }
+                if (!hIcon) {
+                    // Use SHGetImageList (ILD_TRANSPARENT) to bypass shell link overlay badges completely.
+                    SHFILEINFOW sfi = {};
+                    if (SHGetFileInfoW(target.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_LARGEICON)) {
+                        IImageList *iml = nullptr;
+                        if (SUCCEEDED(SHGetImageList(SHIL_LARGE, IID_PPV_ARGS(&iml))) && iml) {
+                            iml->GetIcon(sfi.iIcon, ILD_TRANSPARENT, &hIcon);
+                            iml->Release();
+                        }
+                    }
+                }
+                if (!hIcon && !is_lnk) {
+                    SHFILEINFOW sfi = {};
+                    if (SHGetFileInfoW(target.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) {
+                        hIcon = sfi.hIcon;
+                    }
+                }
+                if (!hIcon && is_lnk) {
+                    // Last resort: extract from resolved exe/ico directly.
+                    ExtractIconExW(target.c_str(), icon_idx, &hIcon, nullptr, 1);
+                }
+                if (hIcon) {
+                    bmp = bitmap_from_hicon(hIcon);
+                    DestroyIcon(hIcon);
+                }
             }
             icons[path] = bmp;
         }
@@ -445,7 +856,10 @@ struct Surface {
     // and extracts the saturation-weighted dominant color (matching original Rust gfx.rs).
     void update_art(const std::vector<uint8_t> &bytes, uint64_t key) {
         if (!rt || key == art_key) return;
-        if (art_bmp) { art_bmp->Release(); art_bmp = nullptr; }
+        if (prev_art_bmp) { prev_art_bmp->Release(); prev_art_bmp = nullptr; }
+        prev_art_bmp = art_bmp;
+        art_bmp = nullptr;
+        art_fade = prev_art_bmp ? 0.0f : 1.0f;
         art_key = key;
         has_dom = false;
         if (bytes.empty()) return;
@@ -460,10 +874,10 @@ struct Surface {
                     if (SUCCEEDED(eng->wic->CreateFormatConverter(&cv)) && cv) {
                         if (SUCCEEDED(cv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
                             rt->CreateBitmapFromWicBitmap(cv, nullptr, &art_bmp);
-                            // Extract dominant color from a 20x20 Fant-scaled copy.
+                            // Extract dominant color from a 20x20 fast-scaled copy (avoids hitch on track skip).
                             IWICBitmapScaler *scaler = nullptr;
                             if (SUCCEEDED(eng->wic->CreateBitmapScaler(&scaler)) && scaler) {
-                                if (SUCCEEDED(scaler->Initialize(cv, 20, 20, WICBitmapInterpolationModeFant))) {
+                                if (SUCCEEDED(scaler->Initialize(cv, 20, 20, WICBitmapInterpolationModeNearestNeighbor))) {
                                     uint8_t px[20 * 20 * 4]{};
                                     WICRect rc = { 0, 0, 20, 20 };
                                     if (SUCCEEDED(scaler->CopyPixels(&rc, 80, sizeof(px), px))) {
@@ -521,10 +935,26 @@ struct Surface {
         or_ = r; og = g; ob = b;
     }
 
+    // Advances album-art crossfade (returns true while animating).
+    bool step_art_fade(float dt) {
+        if (art_fade >= 0.999f) {
+            if (prev_art_bmp) { prev_art_bmp->Release(); prev_art_bmp = nullptr; }
+            art_fade = 1.0f;
+            return false;
+        }
+        art_fade = std::min(1.0f, art_fade + std::clamp(dt, 0.001f, 0.050f) * 5.0f);
+        if (art_fade >= 0.999f) {
+            if (prev_art_bmp) { prev_art_bmp->Release(); prev_art_bmp = nullptr; }
+            art_fade = 1.0f;
+            return false;
+        }
+        return true;
+    }
+
     // Draws rounded album art using a clean D2D bitmap brush + center-crop cover fit.
-    bool draw_art(float x, float y, float rw, float rh, float rad, float a = 1.0f) {
-        if (!art_bmp || !rt || a <= 0.01f) return false;
-        auto sz = art_bmp->GetSize();
+    bool draw_art_bmp(ID2D1Bitmap *bmp, float x, float y, float rw, float rh, float rad, float a = 1.0f) {
+        if (!bmp || !rt || a <= 0.01f) return false;
+        auto sz = bmp->GetSize();
         if (sz.width <= 0 || sz.height <= 0) return false;
         float sx = rw / sz.width, sy = rh / sz.height;
         float sc = std::max(sx, sy);
@@ -533,12 +963,23 @@ struct Surface {
         ID2D1BitmapBrush *bb = nullptr;
         auto bp = D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         auto bsp = D2D1::BrushProperties(a, D2D1::Matrix3x2F::Scale(sc, sc) * D2D1::Matrix3x2F::Translation(tx, ty));
-        if (SUCCEEDED(rt->CreateBitmapBrush(art_bmp, &bp, &bsp, &bb)) && bb) {
+        if (SUCCEEDED(rt->CreateBitmapBrush(bmp, &bp, &bsp, &bb)) && bb) {
             rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + rw, y + rh), rad, rad), bb);
             bb->Release();
             return true;
         }
         return false;
+    }
+    bool draw_art(float x, float y, float rw, float rh, float rad, float a = 1.0f) {
+        if (!art_bmp && !prev_art_bmp) return false;
+        bool drew = false;
+        if (prev_art_bmp && art_fade < 0.999f) {
+            drew |= draw_art_bmp(prev_art_bmp, x, y, rw, rh, rad, a * (art_bmp ? (1.0f - art_fade) : (1.0f - art_fade)));
+        }
+        if (art_bmp) {
+            drew |= draw_art_bmp(art_bmp, x, y, rw, rh, rad, a * (prev_art_bmp ? art_fade : 1.0f));
+        }
+        return drew;
     }
 
     // Draws blurred/subtle art veil behind media flyout.
@@ -634,6 +1075,51 @@ struct Surface {
     void icon_next(float cx, float cy, float z, float r, float g, float b, float a) {
         if (!glyph(0xE893, cx, cy, z, r, g, b, a))
             fill_tri(cx - z * 0.35f, cy - z * 0.35f, cx + z * 0.35f, cy, cx - z * 0.35f, cy + z * 0.35f, r, g, b, a);
+    }
+    void icon_power(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE7E8, cx, cy, z * 0.96f, r, g, b, a)) return;
+        stroke_circle(cx, cy + z * 0.04f, z * 0.34f, 1.5f, r, g, b, a);
+        line(cx, cy - z * 0.42f, cx, cy - z * 0.04f, 1.6f, r, g, b, a);
+    }
+    void icon_sleep(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE708, cx, cy, z * 0.96f, r, g, b, a)) return;
+        stroke_circle(cx, cy, z * 0.34f, 1.5f, r, g, b, a);
+    }
+    void icon_restart(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE777, cx, cy, z * 0.96f, r, g, b, a)) return;
+        if (glyph(0xE72C, cx, cy, z * 0.96f, r, g, b, a)) return;
+        stroke_circle(cx, cy, z * 0.34f, 1.5f, r, g, b, a);
+    }
+    void icon_lock(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE72E, cx, cy, z * 0.96f, r, g, b, a)) return;
+        fill_round(cx - z * 0.28f, cy - z * 0.04f, z * 0.56f, z * 0.42f, 2.0f, r, g, b, a);
+    }
+    void icon_lock_state(float cx, float cy, float z, bool locked, float r, float g, float b, float a) {
+        if (glyph(locked ? 0xE72E : 0xE785, cx, cy, z * 0.96f, r, g, b, a)) return;
+        fill_round(cx - z * 0.28f, cy - z * 0.04f, z * 0.56f, z * 0.42f, 2.0f, r, g, b, a);
+    }
+    void icon_check(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE73E, cx, cy, z * 0.96f, r, g, b, a)) return;
+        D2D1_POINT_2F pts[3] = { { cx - z * 0.32f, cy + z * 0.02f }, { cx - z * 0.08f, cy + z * 0.28f }, { cx + z * 0.36f, cy - z * 0.24f } };
+        poly(pts, 3, false, false, 1.8f, r, g, b, a);
+    }
+    void icon_output_device(float cx, float cy, float z, int kind, float r, float g, float b, float a) {
+        // kind: 0=speaker, 1=bluetooth, 2=headphones/usb
+        wchar_t ch = kind == 1 ? 0xE702 : (kind == 2 ? 0xE7F6 : 0xE7F5);
+        if (glyph(ch, cx, cy, z * 0.92f, r, g, b, a)) return;
+        icon_speaker(cx, cy, z, 0.7f, false, r, g, b, a);
+    }
+    void icon_file(float cx, float cy, float z, bool folder, float r, float g, float b, float a) {
+        if (glyph(folder ? 0xE8B7 : 0xE8A5, cx, cy, z * 0.92f, r, g, b, a)) return;
+        fill_round(cx - z * 0.3f, cy - z * 0.35f, z * 0.6f, z * 0.7f, 2.0f, r, g, b, a * 0.3f);
+    }
+    void icon_switch(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE8AB, cx, cy, z * 0.92f, r, g, b, a)) return;
+        line(cx - z * 0.35f, cy, cx + z * 0.35f, cy, 1.5f, r, g, b, a);
+    }
+    void icon_link(float cx, float cy, float z, bool connected, float r, float g, float b, float a) {
+        if (glyph(connected ? 0xE71B : 0xE702, cx, cy, z * 0.92f, r, g, b, a)) return;
+        stroke_circle(cx, cy, z * 0.3f, 1.5f, r, g, b, a);
     }
 };
 
