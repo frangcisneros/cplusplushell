@@ -301,7 +301,8 @@ if ($FullTransitions) {
     if ($st -ne [IntPtr]::Zero) {
       $rst = New-Object E2EWin+RECT
       [E2EWin]::GetWindowRect($st, [ref]$rst) | Out-Null
-      Assert-Check "Settings size == 880x620 ($($rst.R-$rst.L)x$($rst.B-$rst.T))" (($rst.R - $rst.L) -eq 880 -and ($rst.B - $rst.T) -eq 620)
+      $sw = $rst.R - $rst.L; $sh = $rst.B - $rst.T
+      Assert-Check "Settings resizable size >= 880x600 (${sw}x${sh})" ($sw -ge 880 -and $sh -ge 600) "got ${sw}x${sh}"
       Save-Shot ($rst.L - 8) ($rst.T - 8) ($rst.R - $rst.L + 16) ($rst.B - $rst.T + 16) "e2e_settings.png"
       [E2EWin]::PostMessage($st, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null # WM_CLOSE
       Start-Sleep -Milliseconds 250

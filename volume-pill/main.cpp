@@ -852,7 +852,7 @@ static void show_osd(OsdKind kind, const std::wstring &text, int dev_kind, bool 
 }
 
 static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
-    if (code >= 0) {
+    if (code >= 0 && cfg::get().mod_volume_enabled) {
         auto *kb = (KBDLLHOOKSTRUCT *)lp;
         // Accept both physical and driver-injected volume keys (FN keys / wireless headsets / Bluetooth).
         if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
@@ -884,8 +884,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     if (msg == cfg::changed_msg()) {
+        const auto &sc = cfg::get(true);
         g_theme.refresh();
         sync_vol_window_style(true);
+        if (!sc.mod_volume_enabled) {
+            if (g_visible) { g_visible = g_closing = false; ShowWindow(g_hwnd, SW_HIDE); }
+            if (g_osd_visible) { g_osd_visible = g_osd_closing = false; ShowWindow(g_osd_hwnd, SW_HIDE); }
+            return 0;
+        }
         if (g_visible) render_frame();
         if (g_osd_visible) render_osd();
         return 0;
@@ -913,9 +919,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         open_vol(false);
         return 0;
     }
-    case WM_USER + 42: read_master(); open_vol(true); return 0;
-    case WM_USER + 43: read_master(); if (!g_d3d_fs.load()) open_vol(false); return 0;
+    case WM_USER + 42: if (!cfg::get().mod_volume_enabled) return 0; read_master(); open_vol(true); return 0;
+    case WM_USER + 43: if (!cfg::get().mod_volume_enabled) return 0; read_master(); if (!g_d3d_fs.load()) open_vol(false); return 0;
     case WM_USER + 44: {
+        if (!cfg::get().mod_volume_enabled) return 0;
         AudioDevItem dev;
         if (!get_default_device_info(dev)) return 0;
         if (dev.id == g_last_default_dev_id) return 0;

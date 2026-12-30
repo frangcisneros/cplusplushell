@@ -13,7 +13,14 @@
 namespace cfg {
 
 struct Settings {
+    // Module master toggles (disable any module completely to restore native Windows behavior)
+    bool mod_media_enabled = true;
+    bool mod_volume_enabled = true;
+    bool mod_spotlight_enabled = true;
+    bool mod_cuotas_enabled = true;
+
     // General / Appearance
+    std::string active_theme = "plasma-classic"; // built-in, community, user theme id, or "custom"
     std::string material = "obsidian-flat";     // obsidian-flat | smooth-glass | liquid-glass | acrylic-frost
     float opacity = 0.99f;                      // 0.45 .. 1.00 (used by translucent materials)
     std::string corners = "win11-8";            // win11-8 | smooth-16 | pill-20 | sharp-4
@@ -34,8 +41,68 @@ struct Settings {
     int media_title_max_w = 340;                     // 140 .. 420
     bool media_show_wave = true;
     int media_wave_bands = 10;                       // 6 .. 16
+    std::string media_wave_style = "mirror";         // mirror | monstercat | wave | dots | blocks | spine | ring | spectrum
+    std::string media_wave_pos = "right";            // right | left | behind
+    int media_wave_width = 50;                       // 32 .. 120
+    int media_wave_bar_w = 3;                        // 2 .. 6
+    bool media_wave_peaks = true;
     bool media_hide_fullscreen = true;
     bool media_art_crossfade = true;
+    // Taskbar modular layout (AudioBand-style deeply customizable bar)
+    bool media_tb_show_cover = true;
+    std::string media_tb_cover_pos = "left";         // left | right | center
+    int media_tb_cover_size = 32;                    // 18 .. 40
+    int media_tb_cover_radius = 5;                   // 0 .. 20
+    bool media_tb_cover_border = true;
+
+    bool media_tb_show_title = true;
+    bool media_tb_show_artist = true;
+    int media_tb_title_size = 12;                    // 9 .. 18
+    int media_tb_artist_size = 11;                   // 8 .. 16
+    int media_tb_time_size = 10;                     // 8 .. 15
+    std::string media_tb_text_color_mode = "auto";   // auto | global | album | windows | custom
+    std::string media_tb_text_color_hex = "#FFFFFF";
+
+    bool media_tb_show_controls = false;
+    std::string media_tb_btn_order = "SPKNRL";       // permutation of S(huffle) P(rev) K(play) N(ext) R(epeat) L(ike)
+    bool media_tb_btn_shuffle = true;
+    bool media_tb_btn_like = true;
+    bool media_tb_btn_prev = true;
+    bool media_tb_btn_play = true;
+    bool media_tb_btn_next = true;
+    bool media_tb_btn_repeat = false;
+    std::string media_tb_icon_style = "fluent";      // fluent | filled | outline | pill-play
+    int media_tb_icon_size = 11;                     // 8 .. 20
+    int media_tb_btn_box_w = 22;                     // 16 .. 36
+    int media_tb_btn_gap = 2;                        // 0 .. 12
+    std::string media_tb_icon_color_mode = "auto";   // auto | global | album | windows | custom
+    std::string media_tb_icon_color_hex = "#FFFFFF";
+    std::string media_tb_active_color_mode = "global"; // global | album | windows | custom
+    std::string media_tb_active_color_hex = "";      // used when custom (or legacy non-empty)
+
+    bool media_tb_show_progress = false;
+    bool media_tb_show_time = false;
+    std::string media_tb_progress_style = "stacked"; // stacked | stacked-inv | inline | bottom | top
+    int media_tb_progress_width = 136;               // 44 .. 280
+    int media_tb_progress_h = 3;                     // 1 .. 10
+    bool media_tb_progress_thumb = true;
+    std::string media_tb_prog_fg_mode = "global";    // global | album | windows | custom
+    std::string media_tb_prog_fg_hex = "";           // used when custom (or legacy non-empty)
+    std::string media_tb_prog_bg_mode = "auto";      // auto | global | album | windows | custom
+    std::string media_tb_prog_bg_hex = "";           // used when custom (or legacy non-empty)
+
+    std::string media_tb_wave_color_mode = "global";   // global | album | windows | custom
+    std::string media_tb_wave_color_hex = "#38BDF8";
+    std::string media_tb_lyrics_color_mode = "global"; // global | album | windows | custom
+    std::string media_tb_lyrics_color_hex = "#38BDF8";
+
+    int media_tb_height = 44;                        // 28 .. 46
+    int media_tb_padding_x = 6;                      // 2 .. 18
+    int media_tb_section_gap = 8;                    // 4 .. 20
+    std::string media_tb_bg_mode = "transparent";    // transparent | pill | album | windows | custom
+    std::string media_tb_bg_hex = "#18191E";
+    float media_tb_bg_opacity = 0.85f;               // 0.15 .. 1.00
+    bool media_tb_border = false;
 
     // Volume Pill & OSD
     std::string vol_style = "block-meter";           // block-meter | smooth-pill | fluent-refined | minimal-line
@@ -81,8 +148,25 @@ struct Settings {
         opacity = std::clamp(opacity, 0.45f, 1.0f);
         media_lyrics_width = std::clamp(media_lyrics_width, 100, 280);
         media_lyrics_offset_ms = std::clamp(media_lyrics_offset_ms, -1500, 1500);
-        media_title_max_w = std::clamp(media_title_max_w, 140, 420);
+        media_title_max_w = std::clamp(media_title_max_w, 100, 420);
         media_wave_bands = std::clamp(media_wave_bands, 6, 16);
+        media_wave_width = std::clamp(media_wave_width, 32, 120);
+        media_wave_bar_w = std::clamp(media_wave_bar_w, 2, 6);
+        media_tb_cover_size = std::clamp(media_tb_cover_size, 18, 40);
+        media_tb_cover_radius = std::clamp(media_tb_cover_radius, 0, 20);
+        media_tb_title_size = std::clamp(media_tb_title_size, 9, 18);
+        media_tb_artist_size = std::clamp(media_tb_artist_size, 8, 16);
+        media_tb_time_size = std::clamp(media_tb_time_size, 8, 15);
+        media_tb_icon_size = std::clamp(media_tb_icon_size, 8, 20);
+        media_tb_btn_box_w = std::clamp(media_tb_btn_box_w, 16, 36);
+        media_tb_btn_gap = std::clamp(media_tb_btn_gap, 0, 12);
+        media_tb_progress_width = std::clamp(media_tb_progress_width, 44, 280);
+        media_tb_progress_h = std::clamp(media_tb_progress_h, 1, 10);
+        media_tb_height = std::clamp(media_tb_height, 28, 46);
+        media_tb_padding_x = std::clamp(media_tb_padding_x, 2, 18);
+        media_tb_section_gap = std::clamp(media_tb_section_gap, 4, 20);
+        media_tb_bg_opacity = std::clamp(media_tb_bg_opacity, 0.15f, 1.0f);
+        if (media_tb_btn_order.empty()) media_tb_btn_order = "SPKNRL";
         vol_step = std::clamp(vol_step, 1, 10);
         vol_auto_hide_ms = std::clamp(vol_auto_hide_ms, 800, 5000);
         osd_duration_ms = std::clamp(osd_duration_ms, 700, 3500);
@@ -139,14 +223,19 @@ struct Settings {
         return 0.16;
     }
 
-    bool parse_accent_hex(float &r, float &g, float &b) const {
+    static bool parse_hex_color(const std::string &hex, float &r, float &g, float &b) {
+        if (hex.empty()) return false;
         unsigned ir = 0, ig = 0, ib = 0;
-        if (sscanf_s(accent_hex.c_str(), "#%02x%02x%02x", &ir, &ig, &ib) == 3 ||
-            sscanf_s(accent_hex.c_str(), "#%02X%02X%02X", &ir, &ig, &ib) == 3) {
+        if (sscanf_s(hex.c_str(), "#%02x%02x%02x", &ir, &ig, &ib) == 3 ||
+            sscanf_s(hex.c_str(), "#%02X%02X%02X", &ir, &ig, &ib) == 3) {
             r = ir / 255.0f; g = ig / 255.0f; b = ib / 255.0f;
             return true;
         }
         return false;
+    }
+
+    bool parse_accent_hex(float &r, float &g, float &b) const {
+        return parse_hex_color(accent_hex, r, g, b);
     }
 };
 
@@ -253,7 +342,12 @@ inline void parse_json(const std::string &text, Settings &cfg) {
             try { return std::stof(sv); } catch (...) { return def; }
         };
 
-        if (key == "material" && is_str) cfg.material = sv;
+        if (key == "mod_media_enabled") cfg.mod_media_enabled = as_bool(cfg.mod_media_enabled);
+        else if (key == "mod_volume_enabled") cfg.mod_volume_enabled = as_bool(cfg.mod_volume_enabled);
+        else if (key == "mod_spotlight_enabled") cfg.mod_spotlight_enabled = as_bool(cfg.mod_spotlight_enabled);
+        else if (key == "mod_cuotas_enabled") cfg.mod_cuotas_enabled = as_bool(cfg.mod_cuotas_enabled);
+        else if (key == "active_theme" && is_str) cfg.active_theme = sv;
+        else if (key == "material" && is_str) cfg.material = sv;
         else if (key == "opacity") cfg.opacity = as_flt(cfg.opacity);
         else if (key == "corners" && is_str) cfg.corners = sv;
         else if (key == "theme_mode" && is_str) cfg.theme_mode = sv;
@@ -272,8 +366,62 @@ inline void parse_json(const std::string &text, Settings &cfg) {
         else if (key == "media_title_max_w") cfg.media_title_max_w = as_int(cfg.media_title_max_w);
         else if (key == "media_show_wave") cfg.media_show_wave = as_bool(cfg.media_show_wave);
         else if (key == "media_wave_bands") cfg.media_wave_bands = as_int(cfg.media_wave_bands);
+        else if (key == "media_wave_style" && is_str) cfg.media_wave_style = sv;
+        else if (key == "media_wave_pos" && is_str) cfg.media_wave_pos = sv;
+        else if (key == "media_wave_width") cfg.media_wave_width = as_int(cfg.media_wave_width);
+        else if (key == "media_wave_bar_w") cfg.media_wave_bar_w = as_int(cfg.media_wave_bar_w);
+        else if (key == "media_wave_peaks") cfg.media_wave_peaks = as_bool(cfg.media_wave_peaks);
         else if (key == "media_hide_fullscreen") cfg.media_hide_fullscreen = as_bool(cfg.media_hide_fullscreen);
         else if (key == "media_art_crossfade") cfg.media_art_crossfade = as_bool(cfg.media_art_crossfade);
+        else if (key == "media_tb_show_cover") cfg.media_tb_show_cover = as_bool(cfg.media_tb_show_cover);
+        else if (key == "media_tb_cover_pos" && is_str) cfg.media_tb_cover_pos = sv;
+        else if (key == "media_tb_cover_size") cfg.media_tb_cover_size = as_int(cfg.media_tb_cover_size);
+        else if (key == "media_tb_cover_radius") cfg.media_tb_cover_radius = as_int(cfg.media_tb_cover_radius);
+        else if (key == "media_tb_cover_border") cfg.media_tb_cover_border = as_bool(cfg.media_tb_cover_border);
+        else if (key == "media_tb_show_title") cfg.media_tb_show_title = as_bool(cfg.media_tb_show_title);
+        else if (key == "media_tb_show_artist") cfg.media_tb_show_artist = as_bool(cfg.media_tb_show_artist);
+        else if (key == "media_tb_title_size") cfg.media_tb_title_size = as_int(cfg.media_tb_title_size);
+        else if (key == "media_tb_artist_size") cfg.media_tb_artist_size = as_int(cfg.media_tb_artist_size);
+        else if (key == "media_tb_time_size") cfg.media_tb_time_size = as_int(cfg.media_tb_time_size);
+        else if (key == "media_tb_text_color_mode" && is_str) cfg.media_tb_text_color_mode = sv;
+        else if (key == "media_tb_text_color_hex" && is_str) cfg.media_tb_text_color_hex = sv;
+        else if (key == "media_tb_show_controls") cfg.media_tb_show_controls = as_bool(cfg.media_tb_show_controls);
+        else if (key == "media_tb_btn_order" && is_str) cfg.media_tb_btn_order = sv;
+        else if (key == "media_tb_btn_shuffle") cfg.media_tb_btn_shuffle = as_bool(cfg.media_tb_btn_shuffle);
+        else if (key == "media_tb_btn_like") cfg.media_tb_btn_like = as_bool(cfg.media_tb_btn_like);
+        else if (key == "media_tb_btn_prev") cfg.media_tb_btn_prev = as_bool(cfg.media_tb_btn_prev);
+        else if (key == "media_tb_btn_play") cfg.media_tb_btn_play = as_bool(cfg.media_tb_btn_play);
+        else if (key == "media_tb_btn_next") cfg.media_tb_btn_next = as_bool(cfg.media_tb_btn_next);
+        else if (key == "media_tb_btn_repeat") cfg.media_tb_btn_repeat = as_bool(cfg.media_tb_btn_repeat);
+        else if (key == "media_tb_icon_style" && is_str) cfg.media_tb_icon_style = sv;
+        else if (key == "media_tb_icon_size") cfg.media_tb_icon_size = as_int(cfg.media_tb_icon_size);
+        else if (key == "media_tb_btn_box_w") cfg.media_tb_btn_box_w = as_int(cfg.media_tb_btn_box_w);
+        else if (key == "media_tb_btn_gap") cfg.media_tb_btn_gap = as_int(cfg.media_tb_btn_gap);
+        else if (key == "media_tb_icon_color_mode" && is_str) cfg.media_tb_icon_color_mode = sv;
+        else if (key == "media_tb_icon_color_hex" && is_str) cfg.media_tb_icon_color_hex = sv;
+        else if (key == "media_tb_active_color_mode" && is_str) cfg.media_tb_active_color_mode = sv;
+        else if (key == "media_tb_active_color_hex" && is_str) cfg.media_tb_active_color_hex = sv;
+        else if (key == "media_tb_show_progress") cfg.media_tb_show_progress = as_bool(cfg.media_tb_show_progress);
+        else if (key == "media_tb_show_time") cfg.media_tb_show_time = as_bool(cfg.media_tb_show_time);
+        else if (key == "media_tb_progress_style" && is_str) cfg.media_tb_progress_style = sv;
+        else if (key == "media_tb_progress_width") cfg.media_tb_progress_width = as_int(cfg.media_tb_progress_width);
+        else if (key == "media_tb_progress_h") cfg.media_tb_progress_h = as_int(cfg.media_tb_progress_h);
+        else if (key == "media_tb_progress_thumb") cfg.media_tb_progress_thumb = as_bool(cfg.media_tb_progress_thumb);
+        else if (key == "media_tb_prog_fg_mode" && is_str) cfg.media_tb_prog_fg_mode = sv;
+        else if (key == "media_tb_prog_fg_hex" && is_str) cfg.media_tb_prog_fg_hex = sv;
+        else if (key == "media_tb_prog_bg_mode" && is_str) cfg.media_tb_prog_bg_mode = sv;
+        else if (key == "media_tb_prog_bg_hex" && is_str) cfg.media_tb_prog_bg_hex = sv;
+        else if (key == "media_tb_wave_color_mode" && is_str) cfg.media_tb_wave_color_mode = sv;
+        else if (key == "media_tb_wave_color_hex" && is_str) cfg.media_tb_wave_color_hex = sv;
+        else if (key == "media_tb_lyrics_color_mode" && is_str) cfg.media_tb_lyrics_color_mode = sv;
+        else if (key == "media_tb_lyrics_color_hex" && is_str) cfg.media_tb_lyrics_color_hex = sv;
+        else if (key == "media_tb_height") cfg.media_tb_height = as_int(cfg.media_tb_height);
+        else if (key == "media_tb_padding_x") cfg.media_tb_padding_x = as_int(cfg.media_tb_padding_x);
+        else if (key == "media_tb_section_gap") cfg.media_tb_section_gap = as_int(cfg.media_tb_section_gap);
+        else if (key == "media_tb_bg_mode" && is_str) cfg.media_tb_bg_mode = sv;
+        else if (key == "media_tb_bg_hex" && is_str) cfg.media_tb_bg_hex = sv;
+        else if (key == "media_tb_bg_opacity") cfg.media_tb_bg_opacity = as_flt(cfg.media_tb_bg_opacity);
+        else if (key == "media_tb_border") cfg.media_tb_border = as_bool(cfg.media_tb_border);
 
         else if (key == "vol_style" && is_str) cfg.vol_style = sv;
         else if (key == "vol_step") cfg.vol_step = as_int(cfg.vol_step);
@@ -324,6 +472,11 @@ inline std::string serialize_json(const Settings &c) {
     auto add_i = [&](const char *k, int v) { out += "  \""; out += k; out += "\": "; out += std::to_string(v); out += ",\n"; };
     auto add_f = [&](const char *k, const char *v) { out += "  \""; out += k; out += "\": "; out += v; out += ",\n"; };
 
+    add_b("mod_media_enabled", c.mod_media_enabled);
+    add_b("mod_volume_enabled", c.mod_volume_enabled);
+    add_b("mod_spotlight_enabled", c.mod_spotlight_enabled);
+    add_b("mod_cuotas_enabled", c.mod_cuotas_enabled);
+    add_s("active_theme", c.active_theme);
     add_s("material", c.material);
     add_f("opacity", flt);
     add_s("corners", c.corners);
@@ -343,8 +496,63 @@ inline std::string serialize_json(const Settings &c) {
     add_i("media_title_max_w", c.media_title_max_w);
     add_b("media_show_wave", c.media_show_wave);
     add_i("media_wave_bands", c.media_wave_bands);
+    add_s("media_wave_style", c.media_wave_style);
+    add_s("media_wave_pos", c.media_wave_pos);
+    add_i("media_wave_width", c.media_wave_width);
+    add_i("media_wave_bar_w", c.media_wave_bar_w);
+    add_b("media_wave_peaks", c.media_wave_peaks);
     add_b("media_hide_fullscreen", c.media_hide_fullscreen);
     add_b("media_art_crossfade", c.media_art_crossfade);
+    char flt_bg[32]; sprintf_s(flt_bg, "%.2f", c.media_tb_bg_opacity);
+    add_b("media_tb_show_cover", c.media_tb_show_cover);
+    add_s("media_tb_cover_pos", c.media_tb_cover_pos);
+    add_i("media_tb_cover_size", c.media_tb_cover_size);
+    add_i("media_tb_cover_radius", c.media_tb_cover_radius);
+    add_b("media_tb_cover_border", c.media_tb_cover_border);
+    add_b("media_tb_show_title", c.media_tb_show_title);
+    add_b("media_tb_show_artist", c.media_tb_show_artist);
+    add_i("media_tb_title_size", c.media_tb_title_size);
+    add_i("media_tb_artist_size", c.media_tb_artist_size);
+    add_i("media_tb_time_size", c.media_tb_time_size);
+    add_s("media_tb_text_color_mode", c.media_tb_text_color_mode);
+    add_s("media_tb_text_color_hex", c.media_tb_text_color_hex);
+    add_b("media_tb_show_controls", c.media_tb_show_controls);
+    add_s("media_tb_btn_order", c.media_tb_btn_order);
+    add_b("media_tb_btn_shuffle", c.media_tb_btn_shuffle);
+    add_b("media_tb_btn_like", c.media_tb_btn_like);
+    add_b("media_tb_btn_prev", c.media_tb_btn_prev);
+    add_b("media_tb_btn_play", c.media_tb_btn_play);
+    add_b("media_tb_btn_next", c.media_tb_btn_next);
+    add_b("media_tb_btn_repeat", c.media_tb_btn_repeat);
+    add_s("media_tb_icon_style", c.media_tb_icon_style);
+    add_i("media_tb_icon_size", c.media_tb_icon_size);
+    add_i("media_tb_btn_box_w", c.media_tb_btn_box_w);
+    add_i("media_tb_btn_gap", c.media_tb_btn_gap);
+    add_s("media_tb_icon_color_mode", c.media_tb_icon_color_mode);
+    add_s("media_tb_icon_color_hex", c.media_tb_icon_color_hex);
+    add_s("media_tb_active_color_mode", c.media_tb_active_color_mode);
+    add_s("media_tb_active_color_hex", c.media_tb_active_color_hex);
+    add_b("media_tb_show_progress", c.media_tb_show_progress);
+    add_b("media_tb_show_time", c.media_tb_show_time);
+    add_s("media_tb_progress_style", c.media_tb_progress_style);
+    add_i("media_tb_progress_width", c.media_tb_progress_width);
+    add_i("media_tb_progress_h", c.media_tb_progress_h);
+    add_b("media_tb_progress_thumb", c.media_tb_progress_thumb);
+    add_s("media_tb_prog_fg_mode", c.media_tb_prog_fg_mode);
+    add_s("media_tb_prog_fg_hex", c.media_tb_prog_fg_hex);
+    add_s("media_tb_prog_bg_mode", c.media_tb_prog_bg_mode);
+    add_s("media_tb_prog_bg_hex", c.media_tb_prog_bg_hex);
+    add_s("media_tb_wave_color_mode", c.media_tb_wave_color_mode);
+    add_s("media_tb_wave_color_hex", c.media_tb_wave_color_hex);
+    add_s("media_tb_lyrics_color_mode", c.media_tb_lyrics_color_mode);
+    add_s("media_tb_lyrics_color_hex", c.media_tb_lyrics_color_hex);
+    add_i("media_tb_height", c.media_tb_height);
+    add_i("media_tb_padding_x", c.media_tb_padding_x);
+    add_i("media_tb_section_gap", c.media_tb_section_gap);
+    add_s("media_tb_bg_mode", c.media_tb_bg_mode);
+    add_s("media_tb_bg_hex", c.media_tb_bg_hex);
+    add_f("media_tb_bg_opacity", flt_bg);
+    add_b("media_tb_border", c.media_tb_border);
 
     add_s("vol_style", c.vol_style);
     add_i("vol_step", c.vol_step);

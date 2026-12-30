@@ -1,0 +1,28 @@
+name: "💡 Proponer Idea o Tema"
+description: "Sugerí una función nueva, mejora de UX o compartí un tema para la Tienda de Temas."
+title: "[Idea]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ¿Tenés una idea nueva o armaste un tema copado para compartir en la **Tienda de Temas**?
+        > 🔒 **Privacidad**: no se recolectan datos personales ni telemetría.
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: "Describí tu idea o tema"
+      description: "Contanos qué te gustaría agregar o cómo debería verse/funcionar."
+      placeholder: "Por ejemplo: me gustaría poder cambiar el orden de los botones o agregar un tema estilo..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: mockup
+    attributes:
+      label: "Capturas / Referencias / JSON del tema (opcional)"
+      description: "Podés pegar capturas con Ctrl+V o pegar el contenido de tu archivo .json guardado en %APPDATA%\\PlasmaAudioPill\\themes\\."
+      placeholder: "Pegá capturas con Ctrl+V o el JSON de tu tema..."
+    validations:
+      required: false

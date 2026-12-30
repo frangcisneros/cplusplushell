@@ -1,0 +1,156 @@
+name: Release & Auto-Tag
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'LICENSE'
+      - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump mode (auto detects from Conventional Commits)'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository (full history & tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next semantic version
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bumpMode = "${{ github.event.inputs.bump }}"
+          if ([string]::IsNullOrWhiteSpace($bumpMode)) { $bumpMode = "auto" }
+
+          # Check if HEAD already has a v*.*.* tag (avoid duplicate releases)
+          $headTag = git tag --points-at HEAD --list "v*.*.*" | Select-Object -First 1
+          if ($headTag -and "${{ github.event_name }}" -ne "workflow_dispatch") {
+            Write-Host "HEAD already tagged as $headTag — skipping release."
+            "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+
+          $lastTag = git tag --list "v*.*.*" --sort=-v:refname | Select-Object -First 1
+          if (-not $lastTag) {
+            $nextVer = "1.0.0"
+          } else {
+            if ($lastTag -notmatch '^v(\d+)\.(\d+)\.(\d+)$') {
+              throw "Unexpected tag format: $lastTag"
+            }
+            $maj = [int]$Matches[1]
+            $min = [int]$Matches[2]
+            $pat = [int]$Matches[3]
+
+            if ($bumpMode -eq "auto") {
+              $commits = git log "$lastTag..HEAD" --pretty=format:"%s%n%b"
+              if ($commits -match 'BREAKING CHANGE|^[a-z]+(\([^)]+\))?!:') {
+                $bumpMode = "major"
+              } elseif ($commits -match '(?m)^feat(\([^)]+\))?:') {
+                $bumpMode = "minor"
+              } else {
+                $bumpMode = "patch"
+              }
+            }
+
+            if ($bumpMode -eq "major") { $maj++; $min = 0; $pat = 0 }
+            elseif ($bumpMode -eq "minor") { $min++; $pat = 0 }
+            else { $pat++ }
+
+            $nextVer = "$maj.$min.$pat"
+          }
+
+          $nextTag = "v$nextVer"
+          Write-Host "Last tag: $lastTag | Bump: $bumpMode | Next release: $nextTag"
+          "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$nextVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$nextTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Ensure Inno Setup 6 is available
+        if: steps.ver.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not $iscc -and -not (Test-Path $defaultPath)) {
+            choco install innosetup -y --no-progress
+          }
+          if (Test-Path $defaultPath) {
+            "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+
+      - name: Build binaries & Windows Setup (.exe)
+        if: steps.ver.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          .\build.ps1 -Version "${{ steps.ver.outputs.version }}" -Installer
+
+      - name: Package portable ZIP & SHA256 checksums
+        if: steps.ver.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $stage = "dist\portable"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          foreach ($f in @("dist\cplusplushell.exe", "dist\taskbar-tweaks.exe", "dist\taskbar-tap.dll", "LICENSE")) {
+            if (Test-Path $f) { Copy-Item $f $stage }
+          }
+          $zipPath = "dist\cplusplushell-portable-v$ver.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          Remove-Item $stage -Recurse -Force
+
+          $setupPath = "dist\cplusplushell-Setup-v$ver.exe"
+          if (-not (Test-Path $setupPath)) { throw "Installer not found at $setupPath" }
+
+          $hashes = @()
+          foreach ($a in @($setupPath, $zipPath)) {
+            $h = (Get-FileHash -Path $a -Algorithm SHA256).Hash.ToLower()
+            $hashes += "$h  $(Split-Path -Leaf $a)"
+          }
+          $hashes | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Create & push Git tag
+        if: steps.ver.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a $tag -m "Release $tag"
+          git push origin $tag
+
+      - name: Publish GitHub Release
+        if: steps.ver.outputs.skip != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: cplusplushell ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/cplusplushell-Setup-v${{ steps.ver.outputs.version }}.exe
+            dist/cplusplushell-portable-v${{ steps.ver.outputs.version }}.zip
+            dist/SHA256SUMS.txt

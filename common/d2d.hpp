@@ -332,6 +332,7 @@ struct Theme {
     bool dark = true;
     bool taskbar_dark = true;
     float ar = 0.0f, ag = 0.47f, ab = 0.83f;
+    float win_ar = 0.0f, win_ag = 0.47f, win_ab = 0.83f;
 
     void refresh() {
         const auto &sc = cfg::get();
@@ -356,9 +357,10 @@ struct Theme {
         if (RegGetValueW(HKEY_CURRENT_USER,
                 L"Software\\Microsoft\\Windows\\DWM",
                 L"AccentColor", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS && val != 0) {
-            ar = (val & 0xFF) / 255.0f;
-            ag = ((val >> 8) & 0xFF) / 255.0f;
-            ab = ((val >> 16) & 0xFF) / 255.0f;
+            win_ar = (val & 0xFF) / 255.0f;
+            win_ag = ((val >> 8) & 0xFF) / 255.0f;
+            win_ab = ((val >> 16) & 0xFF) / 255.0f;
+            ar = win_ar; ag = win_ag; ab = win_ab;
         }
         if (sc.accent_mode == "custom") {
             float cr = 0, cg = 0, cb = 0;
@@ -467,11 +469,13 @@ struct D2DEngine {
         return true;
     }
 
-    ~D2DEngine() {
-        if (wic) wic->Release();
-        if (dw) dw->Release();
-        if (d2d) d2d->Release();
+    void shutdown() {
+        if (wic) { wic->Release(); wic = nullptr; }
+        if (dw) { dw->Release(); dw = nullptr; }
+        if (d2d) { d2d->Release(); d2d = nullptr; }
     }
+
+    ~D2DEngine() { shutdown(); }
 };
 
 // ---------- Per-window Direct2D Surface ----------
@@ -528,9 +532,15 @@ struct Surface {
         if (rt) { rt->Release(); rt = nullptr; }
     }
 
-    ~Surface() {
+    void reset_all() {
         close_rt();
         for (auto &kv : fmts) if (kv.second) kv.second->Release();
+        fmts.clear();
+        hwnd = nullptr;
+    }
+
+    ~Surface() {
+        reset_all();
     }
 
     void resize(int nw, int nh) {
@@ -1181,6 +1191,32 @@ struct Surface {
         if (!glyph(0xE893, cx, cy, z, r, g, b, a))
             fill_tri(cx - z * 0.35f, cy - z * 0.35f, cx + z * 0.35f, cy, cx - z * 0.35f, cy + z * 0.35f, r, g, b, a);
     }
+    void icon_shuffle(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE8B1, cx, cy, z, r, g, b, a)) return;
+        line(cx - z * 0.38f, cy - z * 0.24f, cx + z * 0.38f, cy + z * 0.24f, 1.4f, r, g, b, a);
+        line(cx - z * 0.38f, cy + z * 0.24f, cx + z * 0.38f, cy - z * 0.24f, 1.4f, r, g, b, a);
+    }
+    void icon_repeat(float cx, float cy, float z, int mode, float r, float g, float b, float a) {
+        // mode: 0=off, 1=all, 2=one
+        wchar_t ch = (mode == 2) ? 0xE8ED : 0xE8EE;
+        if (glyph(ch, cx, cy, z, r, g, b, a)) return;
+        stroke_circle(cx, cy, z * 0.32f, 1.4f, r, g, b, a);
+    }
+    void icon_heart(float cx, float cy, float z, bool filled, float r, float g, float b, float a) {
+        wchar_t ch = filled ? 0xEB52 : 0xEB51;
+        if (glyph(ch, cx, cy, z, r, g, b, a)) return;
+        if (filled) fill_circle(cx, cy, z * 0.30f, r, g, b, a);
+        else stroke_circle(cx, cy, z * 0.30f, 1.4f, r, g, b, a);
+    }
+    void icon_trash(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE74D, cx, cy, z, r, g, b, a)) return;
+        stroke_round(cx - z * 0.26f, cy - z * 0.26f, z * 0.52f, z * 0.56f, 1.5f, 1.3f, r, g, b, a);
+    }
+    void icon_camera(float cx, float cy, float z, float r, float g, float b, float a) {
+        if (glyph(0xE722, cx, cy, z, r, g, b, a)) return;
+        stroke_round(cx - z * 0.36f, cy - z * 0.24f, z * 0.72f, z * 0.48f, 2.0f, 1.3f, r, g, b, a);
+        stroke_circle(cx, cy, z * 0.14f, 1.2f, r, g, b, a);
+    }
     void icon_power(float cx, float cy, float z, float r, float g, float b, float a) {
         if (glyph(0xE7E8, cx, cy, z * 0.96f, r, g, b, a)) return;
         stroke_circle(cx, cy + z * 0.04f, z * 0.34f, 1.5f, r, g, b, a);
@@ -1226,6 +1262,385 @@ struct Surface {
         if (glyph(connected ? 0xE71B : 0xE702, cx, cy, z * 0.92f, r, g, b, a)) return;
         stroke_circle(cx, cy, z * 0.3f, 1.5f, r, g, b, a);
     }
+
+    // Styled media transport icon supporting fluent | filled | outline | pill-play
+    // kind: 1=shuffle, 2=prev, 3=play/pause, 4=next, 5=repeat, 6=like
+    void draw_media_icon(int kind, const std::string &style, float cx, float cy, float z,
+                         float r, float g, float b, float a,
+                         bool playing, int repeat_mode, bool liked,
+                         float ac_r, float ac_g, float ac_b, bool dark_bg) {
+        bool is_filled = (style == "filled");
+        bool is_outline = (style == "outline");
+        bool is_pill_play = (style == "pill-play");
+
+        if (kind == 3 && is_pill_play) {
+            float rad = std::max(7.0f, z * 0.76f);
+            fill_circle(cx, cy, rad, r, g, b, 0.96f);
+            float ir = dark_bg ? 0.08f : 0.98f;
+            float sz = z * 0.68f;
+            if (playing) {
+                float bw = std::max(1.8f, sz * 0.24f);
+                fill_round(cx - sz * 0.28f, cy - sz * 0.36f, bw, sz * 0.72f, 1.0f, ir, ir, ir, 0.98f);
+                fill_round(cx + sz * 0.06f, cy - sz * 0.36f, bw, sz * 0.72f, 1.0f, ir, ir, ir, 0.98f);
+            } else {
+                fill_tri(cx - sz * 0.24f, cy - sz * 0.38f, cx + sz * 0.42f, cy, cx - sz * 0.24f, cy + sz * 0.38f, ir, ir, ir, 0.98f);
+            }
+            return;
+        }
+
+        if (kind == 2 && (is_filled || is_outline)) {
+            float h = z * 0.38f, w = z * 0.34f;
+            float bar_x = cx - w - 1.2f;
+            line(bar_x, cy - h, bar_x, cy + h, is_filled ? 1.8f : 1.35f, r, g, b, a);
+            D2D1_POINT_2F pts[3] = { { cx + w, cy - h }, { bar_x + 1.5f, cy }, { cx + w, cy + h } };
+            poly(pts, 3, true, is_filled, 1.35f, r, g, b, a);
+            return;
+        }
+        if (kind == 4 && (is_filled || is_outline)) {
+            float h = z * 0.38f, w = z * 0.34f;
+            float bar_x = cx + w + 1.2f;
+            line(bar_x, cy - h, bar_x, cy + h, is_filled ? 1.8f : 1.35f, r, g, b, a);
+            D2D1_POINT_2F pts[3] = { { cx - w, cy - h }, { bar_x - 1.5f, cy }, { cx - w, cy + h } };
+            poly(pts, 3, true, is_filled, 1.35f, r, g, b, a);
+            return;
+        }
+        if (kind == 3 && (is_filled || is_outline)) {
+            if (playing) {
+                float bw = is_filled ? std::max(2.2f, z * 0.24f) : std::max(1.6f, z * 0.16f);
+                float bh = z * 0.78f;
+                fill_round(cx - z * 0.28f, cy - bh * 0.5f, bw, bh, 1.0f, r, g, b, a);
+                fill_round(cx + z * 0.08f, cy - bh * 0.5f, bw, bh, 1.0f, r, g, b, a);
+            } else {
+                float h = z * 0.42f;
+                D2D1_POINT_2F pts[3] = { { cx - z * 0.28f, cy - h }, { cx + z * 0.42f, cy }, { cx - z * 0.28f, cy + h } };
+                poly(pts, 3, true, is_filled, 1.4f, r, g, b, a);
+            }
+            return;
+        }
+
+        (void)ac_r; (void)ac_g; (void)ac_b;
+        if (kind == 1) icon_shuffle(cx, cy, z, r, g, b, a);
+        else if (kind == 2) icon_prev(cx, cy, z, r, g, b, a);
+        else if (kind == 3) { if (playing) icon_pause(cx, cy, z, r, g, b, a); else icon_play(cx, cy, z, r, g, b, a); }
+        else if (kind == 4) icon_next(cx, cy, z, r, g, b, a);
+        else if (kind == 5) icon_repeat(cx, cy, z, repeat_mode, r, g, b, a);
+        else if (kind == 6) icon_heart(cx, cy, z, liked, r, g, b, a);
+    }
+
+    // World-class 8-style Direct2D Audio Visualizer (Mirror | Monstercat | Wave | Dots | Blocks LED | Spine | Ring | Spectrum)
+    void draw_visualizer(const std::string &style, const float *vals, const float *peaks, int src_n, int nb,
+                         float x, float y, float w, float h, float bar_w_in, bool show_peaks,
+                         float r, float g, float b, float a) {
+        if (!rt || !vals || src_n <= 0 || nb <= 0 || w < 8.0f || h < 8.0f || a <= 0.005f) return;
+        nb = std::clamp(nb, 4, 24);
+        auto sample_v = [&](int i) -> float {
+            int bi = std::clamp((i * src_n) / nb, 0, src_n - 1);
+            return std::clamp(vals[bi], 0.0f, 1.0f);
+        };
+        auto sample_p = [&](int i) -> float {
+            if (!peaks) return sample_v(i);
+            int bi = std::clamp((i * src_n) / nb, 0, src_n - 1);
+            return std::clamp(peaks[bi], 0.0f, 1.0f);
+        };
+
+        float pad_v = 3.0f;
+        float max_h = std::max(8.0f, h - pad_v * 2.0f);
+        float cy = y + h * 0.5f;
+        float bot = y + h - pad_v;
+
+        // 1. RING (VisBubble circular radial spectrum)
+        if (style == "ring") {
+            float cx = x + w * 0.5f;
+            float base_r = std::min(w, h) * 0.24f;
+            float ray_max = std::min(w, h) * 0.24f;
+            stroke_circle(cx, cy, base_r, 1.3f, r, g, b, a * 0.45f);
+            int rays = std::clamp(nb * 2, 12, 28);
+            for (int i = 0; i < rays; ++i) {
+                float ang = (float)i * (6.2831853f / (float)rays) - 1.5707963f;
+                int si = (i < rays / 2) ? (i * nb / (rays / 2)) : ((rays - 1 - i) * nb / (rays / 2));
+                float v = sample_v(std::clamp(si, 0, nb - 1));
+                float r0 = base_r + 1.0f;
+                float r1 = r0 + 1.8f + v * ray_max;
+                line(cx + cosf(ang) * r0, cy + sinf(ang) * r0, cx + cosf(ang) * r1, cy + sinf(ang) * r1,
+                     std::clamp(bar_w_in * 0.65f, 1.4f, 3.0f), r, g, b, a * (0.45f + 0.55f * v));
+            }
+            return;
+        }
+
+        // 2. WAVE (Cavasik smooth filled area waveform)
+        if (style == "wave") {
+            std::vector<D2D1_POINT_2F> top_pts;
+            top_pts.reserve((size_t)nb + 2);
+            for (int i = 0; i < nb; ++i) {
+                float px = x + (nb > 1 ? (w * (float)i / (float)(nb - 1)) : (w * 0.5f));
+                float py = bot - (2.0f + sample_v(i) * (max_h - 2.0f));
+                top_pts.push_back({ px, py });
+            }
+            std::vector<D2D1_POINT_2F> area = top_pts;
+            area.push_back({ x + w, bot });
+            area.push_back({ x, bot });
+            poly(area.data(), area.size(), true, true, 1.0f, r, g, b, a * 0.34f);
+            poly(top_pts.data(), top_pts.size(), false, false, std::clamp(bar_w_in * 0.65f, 1.5f, 3.2f), r, g, b, a);
+            return;
+        }
+
+        // 3. SPINE (Cavasik symmetrical dual-mirror diamond/envelope waveform)
+        if (style == "spine") {
+            std::vector<D2D1_POINT_2F> env;
+            env.reserve((size_t)nb * 2);
+            for (int i = 0; i < nb; ++i) {
+                float px = x + (nb > 1 ? (w * (float)i / (float)(nb - 1)) : (w * 0.5f));
+                float amp = 1.5f + sample_v(i) * (max_h * 0.48f);
+                env.push_back({ px, cy - amp });
+            }
+            for (int i = nb - 1; i >= 0; --i) {
+                float px = x + (nb > 1 ? (w * (float)i / (float)(nb - 1)) : (w * 0.5f));
+                float amp = 1.5f + sample_v(i) * (max_h * 0.48f);
+                env.push_back({ px, cy + amp });
+            }
+            poly(env.data(), env.size(), true, true, 1.0f, r, g, b, a * 0.42f);
+            poly(env.data(), env.size(), true, false, 1.3f, r, g, b, a * 0.95f);
+            line(x, cy, x + w, cy, 1.0f, r, g, b, a * 0.55f);
+            return;
+        }
+
+        // Bar-column shared geometry
+        float bw = std::clamp(bar_w_in, 1.8f, std::max(2.0f, w / (float)nb - 1.0f));
+        float gap = (nb > 1) ? std::clamp((w - nb * bw) / (float)(nb - 1), 1.0f, 5.0f) : 0.0f;
+        float tot = nb * bw + (nb - 1) * gap;
+        float sx = x + (w - tot) * 0.5f;
+
+        // 4. DOTS (Cava floating glowing dots + subtle reflection)
+        if (style == "dots") {
+            float rad = std::clamp(bw * 0.62f, 1.5f, 3.6f);
+            for (int i = 0; i < nb; ++i) {
+                float v = sample_v(i);
+                float cx = sx + i * (bw + gap) + bw * 0.5f;
+                float py = bot - rad - v * (max_h - rad * 2.0f);
+                fill_circle(cx, py, rad, r, g, b, a);
+                if (v > 0.12f) fill_circle(cx, bot - rad, rad * 0.65f, r, g, b, a * 0.28f);
+                if (show_peaks) {
+                    float p = sample_p(i);
+                    float pky = bot - rad - p * (max_h - rad * 2.0f);
+                    if (p > v + 0.06f) fill_circle(cx, pky, rad * 0.55f, r, g, b, a * 0.55f);
+                }
+            }
+            return;
+        }
+
+        // 5. BLOCKS (Winamp / Retro LED segmented EQ blocks)
+        if (style == "blocks") {
+            float seg_h = 2.6f, seg_gap = 1.6f;
+            int max_segs = std::max(3, (int)floorf((max_h + seg_gap) / (seg_h + seg_gap)));
+            for (int i = 0; i < nb; ++i) {
+                float v = sample_v(i);
+                int lit = std::max(1, (int)lroundf(v * max_segs));
+                float bx = sx + i * (bw + gap);
+                for (int s = 0; s < lit; ++s) {
+                    float sy = bot - (s + 1) * seg_h - s * seg_gap;
+                    float frac = (float)s / (float)std::max(1, max_segs - 1);
+                    fill_round(bx, sy, bw, seg_h, 0.8f, r, g, b, a * (0.55f + 0.45f * frac));
+                }
+                if (show_peaks) {
+                    int pk = std::clamp((int)lroundf(sample_p(i) * max_segs), 1, max_segs);
+                    if (pk > lit) {
+                        float sy = bot - pk * seg_h - (pk - 1) * seg_gap;
+                        fill_round(bx, sy, bw, seg_h * 0.85f, 0.8f, 1.0f, 1.0f, 1.0f, a * 0.85f);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 6. MONSTERCAT (Iconic bottom-up bars + gravity-falling peak hold caps)
+        if (style == "monstercat") {
+            for (int i = 0; i < nb; ++i) {
+                float v = sample_v(i);
+                float bh = 2.5f + v * (max_h - 4.0f);
+                float bx = sx + i * (bw + gap);
+                fill_round(bx, bot - bh, bw, bh, std::min(1.5f, bw * 0.4f), r, g, b, a);
+                if (show_peaks) {
+                    float p = sample_p(i);
+                    float ph = 2.5f + p * (max_h - 4.0f);
+                    float cap_y = std::max(y + pad_v, bot - ph - 2.6f);
+                    fill_round(bx, cap_y, bw, 1.8f, 0.8f, r, g, b, a * 0.85f);
+                }
+            }
+            return;
+        }
+
+        // 7. SPECTRUM (vis_taskbar center-outward bass-in-middle mirrored bars)
+        if (style == "spectrum") {
+            float mid_i = (nb - 1) * 0.5f;
+            for (int i = 0; i < nb; ++i) {
+                float dist = fabsf((float)i - mid_i) / std::max(1.0f, mid_i);
+                int bi = std::clamp((int)lroundf(dist * (nb - 1)), 0, nb - 1);
+                float v = sample_v(bi);
+                float bh = 2.5f + v * (max_h - 2.5f);
+                float bx = sx + i * (bw + gap);
+                fill_round(bx, bot - bh, bw, bh, bw * 0.45f, r, g, b, a * (0.65f + 0.35f * (1.0f - dist * 0.5f)));
+            }
+            return;
+        }
+
+        // 8. MIRROR (Default Plasma symmetrical center-aligned capsules)
+        for (int i = 0; i < nb; ++i) {
+            float v = sample_v(i);
+            float bh = 3.0f + v * (max_h - 3.0f);
+            float bx = sx + i * (bw + gap);
+            fill_round(bx, cy - bh * 0.5f, bw, bh, bw * 0.5f, r, g, b, a);
+        }
+    }
 };
+
+// ---------- Local IPC snapshot for live Media Pill preview in Settings (strictly local %APPDATA%) ----------
+struct NowPlayingInfo {
+    bool available = false;
+    bool playing = false;
+    int64_t pos_ms = 0;
+    int64_t dur_ms = 0;
+    uint64_t cover_key = 0;
+    std::wstring title;
+    std::wstring artist;
+    std::wstring lyric;
+};
+
+inline std::wstring now_playing_path() {
+    std::wstring d = cfg::dir_path();
+    return d.empty() ? L"" : (d + L"\\now_playing.txt");
+}
+inline std::wstring now_cover_path() {
+    std::wstring d = cfg::dir_path();
+    return d.empty() ? L"" : (d + L"\\now_cover.bin");
+}
+
+inline void save_now_playing(bool available, bool playing, int64_t pos_ms, int64_t dur_ms,
+                             uint64_t cover_key, const std::wstring &title, const std::wstring &artist,
+                             const std::wstring &lyric, const std::vector<uint8_t> &cover_bytes) {
+    static uint64_t s_last_cover_key = 0;
+    static ULONGLONG s_last_write_ms = 0;
+    static bool s_last_avail = false, s_last_play = false;
+    static std::wstring s_last_title, s_last_lyr;
+
+    ULONGLONG now = GetTickCount64();
+    bool state_changed = (available != s_last_avail) || (playing != s_last_play) ||
+                         (title != s_last_title) || (lyric != s_last_lyr) || (cover_key != s_last_cover_key);
+    if (!state_changed && (now - s_last_write_ms) < 900) return;
+
+    s_last_write_ms = now;
+    s_last_avail = available; s_last_play = playing; s_last_title = title; s_last_lyr = lyric;
+
+    auto to_u8 = [](const std::wstring &w) {
+        if (w.empty()) return std::string{};
+        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+        std::string s(n, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), n, nullptr, nullptr);
+        for (char &c : s) if (c == '\r' || c == '\n') c = ' ';
+        return s;
+    };
+
+    if (cover_key != s_last_cover_key) {
+        s_last_cover_key = cover_key;
+        std::wstring cp = now_cover_path();
+        if (!cp.empty()) {
+            if (cover_bytes.empty()) {
+                DeleteFileW(cp.c_str());
+            } else {
+                std::wstring tmp = cp + L".tmp";
+                HANDLE hf = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    DWORD wr = 0;
+                    BOOL ok = WriteFile(hf, cover_bytes.data(), (DWORD)cover_bytes.size(), &wr, nullptr);
+                    CloseHandle(hf);
+                    if (ok) MoveFileExW(tmp.c_str(), cp.c_str(), MOVEFILE_REPLACE_EXISTING);
+                    else DeleteFileW(tmp.c_str());
+                }
+            }
+        }
+    }
+
+    std::wstring np = now_playing_path();
+    if (np.empty()) return;
+    char hdr[160];
+    sprintf_s(hdr, "%d\n%d\n%lld\n%lld\n%llu\n", available ? 1 : 0, playing ? 1 : 0,
+              (long long)pos_ms, (long long)dur_ms, (unsigned long long)cover_key);
+    std::string body = std::string(hdr) + to_u8(title) + "\n" + to_u8(artist) + "\n" + to_u8(lyric) + "\n";
+    std::wstring tmp = np + L".tmp";
+    HANDLE hf = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        BOOL ok = WriteFile(hf, body.data(), (DWORD)body.size(), &wr, nullptr);
+        CloseHandle(hf);
+        if (ok) MoveFileExW(tmp.c_str(), np.c_str(), MOVEFILE_REPLACE_EXISTING);
+        else DeleteFileW(tmp.c_str());
+    }
+}
+
+inline bool load_now_playing(NowPlayingInfo &out, std::vector<uint8_t> *cover_out = nullptr) {
+    out = NowPlayingInfo{};
+    std::wstring np = now_playing_path();
+    if (np.empty()) return false;
+    HANDLE hf = CreateFileW(np.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    std::string buf;
+    if (GetFileSizeEx(hf, &sz) && sz.QuadPart > 0 && sz.QuadPart < 65536) {
+        buf.resize((size_t)sz.QuadPart);
+        DWORD rd = 0;
+        if (ReadFile(hf, buf.data(), (DWORD)buf.size(), &rd, nullptr)) buf.resize(rd);
+        else buf.clear();
+    }
+    CloseHandle(hf);
+    if (buf.empty()) return false;
+
+    auto from_u8 = [](const std::string &s) {
+        if (s.empty()) return std::wstring{};
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+        std::wstring w(n, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+        return w;
+    };
+
+    std::vector<std::string> lines;
+    size_t st = 0;
+    while (st <= buf.size()) {
+        size_t nl = buf.find('\n', st);
+        if (nl == std::string::npos) { lines.push_back(buf.substr(st)); break; }
+        std::string l = buf.substr(st, nl - st);
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        lines.push_back(std::move(l));
+        st = nl + 1;
+    }
+    if (lines.size() < 7) return false;
+    try {
+        out.available = (std::stoi(lines[0]) != 0);
+        out.playing = (std::stoi(lines[1]) != 0);
+        out.pos_ms = std::stoll(lines[2]);
+        out.dur_ms = std::stoll(lines[3]);
+        out.cover_key = std::stoull(lines[4]);
+    } catch (...) { return false; }
+    out.title = from_u8(lines[5]);
+    out.artist = from_u8(lines[6]);
+    if (lines.size() >= 8) out.lyric = from_u8(lines[7]);
+
+    if (cover_out) {
+        cover_out->clear();
+        if (out.available && out.cover_key != 0) {
+            std::wstring cp = now_cover_path();
+            HANDLE cf = CreateFileW(cp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (cf != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER csz{};
+                if (GetFileSizeEx(cf, &csz) && csz.QuadPart > 0 && csz.QuadPart < 4 * 1024 * 1024) {
+                    cover_out->resize((size_t)csz.QuadPart);
+                    DWORD rd = 0;
+                    if (!ReadFile(cf, cover_out->data(), (DWORD)cover_out->size(), &rd, nullptr)) cover_out->clear();
+                    else cover_out->resize(rd);
+                }
+                CloseHandle(cf);
+            }
+        }
+    }
+    return true;
+}
 
 } // namespace ui

@@ -1,0 +1,37 @@
+name: "🐛 Reportar un Bug"
+description: "Reportá un error visual o de comportamiento en cplusplushell (podés pegar capturas con Ctrl+V)."
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Gracias por ayudar a mejorar **cplusplushell**.
+        > 🔒 **Privacidad**: este formulario no envía datos automáticos ni telemetría. Solo compartís lo que escribís o pegás acá.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "¿Qué ocurrió?"
+      description: "Describí brevemente el problema y cómo reproducirlo."
+      placeholder: "Por ejemplo: al scrollear en Settings la última opción queda recortada..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: "Capturas de pantalla (opcional)"
+      description: "Pegá imágenes directo con Ctrl+V o arrastralas acá (podés usar el botón 'Capturar solo Media Pill' o 'Recorte libre' en Settings → Bugs e Ideas)."
+      placeholder: "Pegá tus capturas aquí con Ctrl+V..."
+    validations:
+      required: false
+
+  - type: input
+    id: tech
+    attributes:
+      label: "Info técnica (opcional, sin datos personales)"
+      description: "Podés copiarla desde Settings → Bugs e Ideas → 'Copiar línea técnica'."
+      placeholder: "cplusplushell v1.0.0 | Windows Build 26100 | Tema: audioband-classic"
+    validations:
+      required: false

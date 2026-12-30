@@ -830,6 +830,13 @@ static void tray_update(bool show_alerts = true) {
         memcpy(vals, g_vals, sizeof(vals));
         if (show_alerts) alerts.swap(g_alert_queue);
     }
+    if (!cfg::get().mod_cuotas_enabled) {
+        for (UINT uid = 1; uid <= 2; ++uid) {
+            NOTIFYICONDATAW nid{}; nid.cbSize = sizeof(nid); nid.hWnd = g_hwnd; nid.uID = uid;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        return;
+    }
     bool use_pct = (cfg::get().cuotas_tray_style == "percent");
     for (UINT uid = 1; uid <= 2; ++uid) {
         int ci = find_cat(slots[uid - 1]);
@@ -1238,9 +1245,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == cfg::changed_msg()) {
+        const auto &sc = cfg::get(true);
         g_theme.refresh();
         ui::apply_window_style(g_hwnd, g_theme.dark, POP_W, POP_H);
         ui::apply_window_style(g_hover_hwnd, g_theme.dark, POP_W, CHART_H);
+        if (!sc.mod_cuotas_enabled) {
+            if (g_pop_vis) { g_pop_vis = g_pop_closing = false; ShowWindow(g_hwnd, SW_HIDE); }
+            if (g_hov_vis) { g_hov_vis = g_hov_closing = false; ShowWindow(g_hover_hwnd, SW_HIDE); }
+        }
         tray_update(false);
         if (g_pop_vis) render_popup();
         if (g_hov_vis) render_hover();

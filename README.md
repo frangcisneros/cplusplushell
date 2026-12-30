@@ -25,11 +25,12 @@ Cada módulo corre en su propio hilo de UI dentro de **`cplusplushell.exe`** con
 
 ---
 
-### Media Pill
+### Media Pill (Estudio Bento, 47 temas AudioBand/Plasma y 8 visualizadores FFT)
 
-- **Widget en la barra de tareas** de ancho estable (cero salto ni parpadeo), título sin truncar y **visualizador FFT WASAPI de 10 bandas** con rebind automático al cambiar de salida y downmix 7.1.
+- **Estudio visual Bento todo-en-uno**: personalizá cada detalle en vivo desde un solo panel (portada, orden/estilo/tamaño de iconos `Shuffle`/`Prev`/`Play`/`Next`/`Repeat`/`Like`, tamaños de título/artista/números de tiempo, 5 posiciones de barrita de duración interactiva, márgenes, altura, espaciado y colores **globales o elemento por elemento** con *Color de Portada*, *Color de Windows* o *Color Fijo*).
+- **8 visualizadores de audio FFT WASAPI (hasta 16 bandas)** inspirados en Monstercat, Cavasik, VisBubble y `vis_taskbar`: *Mirror*, *Monstercat* (con picos con gravedad), *Onda* suave, *Puntos*, *LED EQ* retro, *Spine*, *Anillo* radial y *Centro*, posicionables a la derecha, izquierda o **detrás de toda la pill** como fondo ambiental.
 - **Letras sincronizadas `.lrc` (LRCLIB)** a la izquierda de la portada en hasta 2 renglones, con adelanto configurable (`+350 ms` por defecto) y limpieza automática de sufijos `- Live` / `Remaster`.
-- **Visor `cover-bleed`** que se abre solo al hacer clic en la pill (o `Ctrl+Alt+M`), con búsqueda en línea de tiempo, cambio de sesión GSMTC y crossfade de portada anti-caché.
+- **Visor `cover-bleed`** que se abre al hacer clic en la portada/título (o `Ctrl+Alt+M`), con búsqueda en línea de tiempo, cambio de sesión GSMTC y crossfade de portada anti-caché.
 
 ---
 
@@ -67,18 +68,28 @@ Cada módulo corre en su propio hilo de UI dentro de **`cplusplushell.exe`** con
 
 ---
 
-### Settings en vivo
+### Settings en vivo, Galería A–Z de Temas y Feedback
 
 <p align="center">
   <img src="docs/media/settings.webp" alt="Menú nativo de configuración con secciones y buscador en vivo" width="760" />
 </p>
 
-- Interfaz nativa con **6 secciones y buscador instantáneo** para personalizar cada detalle: material (`Obsidian`, `Glass`, `Liquid`, `Frost`), esquinas, tema, acento, estilos de volumen/media, ancho y adelanto de letras, carpetas de Spotlight, alertas de Cuotas IA y tweaks de taskbar.
-- Guarda en `%APPDATA%\PlasmaAudioPill\settings.json` y aplica los cambios **al instante sin reiniciar**. Se abre desde Spotlight (`settings`), clic derecho en Cuotas IA o `cplusplushell.exe --settings`.
+- **47 temas ordenados A–Z (todos los perfiles oficiales de `AudioBand/CommunityProfiles` + Plasma + Visualizadores)**: vista previa gráfica fiel tanto en la galería como en el buscador global, sincronización con el **catálogo comunitario en GitHub** ([`themes/catalog.json`](themes/catalog.json)) y guardado/borrado de **tus propios presets** en `%APPDATA%\PlasmaAudioPill\themes\`.
+- **Control total por módulo**: cada módulo (*Media Pill*, *Volumen & OSD*, *Spotlight*, *Cuotas IA*) tiene un interruptor maestro para habilitarlo o deshabilitarlo por completo en vivo (restaurando el comportamiento nativo de Windows al instante si preferís usar el volumen original o el menú Inicio).
+- **Bugs e Ideas (100% privado)**: botón directo a GitHub Issues con asistente local de capturas al portapapeles (*Capturar solo Media Pill* o *Recorte libre `Win+Shift+S`* para pegar con `Ctrl+V`). **Cero telemetría, cero rastreo y cero datos personales.**
 
 ---
 
 ## Instalación rápida
+
+### Opción 1 — Instalador `.exe` (recomendado)
+
+Descargá el último **`cplusplushell-Setup-vX.Y.Z.exe`** desde [**GitHub Releases**](https://github.com/frangcisneros/cplusplushell/releases/latest):
+- Instalación por usuario en `%LOCALAPPDATA%\Programs\cplusplushell` (sin pedir permisos de administrador).
+- Registro opcional de inicio automático con Windows, accesos directos en Menú Inicio y desinstalador limpio en *Aplicaciones instaladas*.
+- Cada push a `main` compila, auto-taguea la versión (`vX.Y.Z` según Conventional Commits) y publica el `.exe` y `.zip` portable automáticamente vía GitHub Actions.
+
+### Opción 2 — Compilar desde el código fuente
 
 Requisitos: **Windows 11 x64** y **Visual Studio 2022 Build Tools** (C++).
 

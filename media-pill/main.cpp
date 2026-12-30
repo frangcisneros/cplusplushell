@@ -2,6 +2,7 @@
 #include "../common/modules.hpp"
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Media.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <mmdeviceapi.h>
@@ -16,6 +17,7 @@
 #include <complex>
 #include <array>
 #include <sstream>
+#include <unordered_set>
 #include <cwctype>
 
 namespace {
@@ -26,7 +28,7 @@ using namespace winrt::Windows::Storage::Streams;
 static constexpr int MED_W = 356;
 static constexpr int MED_H = 112;
 static constexpr int MED_H_LYR = 138;
-static constexpr int VIS_BARS = 10;
+static constexpr int VIS_BARS = 16;
 static constexpr float VIS_AREA_W = 50.0f;
 static constexpr float VIS_BW = 3.0f;
 static constexpr int TB_H = 44;
@@ -45,6 +47,11 @@ struct MediaSnap {
     bool can_seek = false;
     bool can_next = true;
     bool can_prev = true;
+    bool can_shuffle = false;
+    bool shuffle_active = false;
+    bool has_shuffle_state = false;
+    bool can_repeat = false;
+    int repeat_mode = 0; // 0=None, 1=List(All), 2=Track(One)
     int source_idx = 0;
     int sources = 0;
     int64_t pos_ms = 0;
@@ -79,8 +86,10 @@ static double g_lyr_req_dur_s = 0.0;
 static std::mutex g_lyr_req_mtx;
 static HANDLE g_gsmtc_wake = nullptr;
 static HANDLE g_lyr_wake = nullptr;
-static std::atomic<int> g_pending_cmd{0}; // 1=prev,2=play/pause,3=next,4=seek,5=cycle player
+static std::atomic<int> g_pending_cmd{0}; // 1=prev,2=play/pause,3=next,4=seek,5=cycle player,6=shuffle,7=repeat
 static std::atomic<int64_t> g_pending_seek_ms{0};
+static std::atomic<bool> g_local_shuffle{false};
+static std::atomic<int> g_local_repeat{0};
 static std::atomic<int> g_selected_src{0};
 static std::atomic<bool> g_stop_worker{false};
 static std::atomic<bool> g_vis_paused{false};
@@ -481,7 +490,30 @@ static void gsmtc_worker() {
                 else if (cmd == 2) sess.TryTogglePlayPauseAsync().get();
                 else if (cmd == 3) sess.TrySkipNextAsync().get();
                 else if (cmd == 4) sess.TryChangePlaybackPositionAsync(g_pending_seek_ms.load() * 10000LL).get();
-            } else if (cmd != 0) {
+                else if (cmd == 6) {
+                    bool cur_shuf = g_local_shuffle.load();
+                    if (auto pb0 = sess.GetPlaybackInfo()) {
+                        if (auto sh = pb0.IsShuffleActive()) cur_shuf = sh.Value();
+                    }
+                    bool want = !cur_shuf;
+                    g_local_shuffle.store(want);
+                    try { sess.TryChangeShuffleActiveAsync(want).get(); } catch (...) {}
+                } else if (cmd == 7) {
+                    using RM = winrt::Windows::Media::MediaPlaybackAutoRepeatMode;
+                    int cur_rep = g_local_repeat.load();
+                    if (auto pb0 = sess.GetPlaybackInfo()) {
+                        if (auto rp = pb0.AutoRepeatMode()) {
+                            if (rp.Value() == RM::List) cur_rep = 1;
+                            else if (rp.Value() == RM::Track) cur_rep = 2;
+                            else cur_rep = 0;
+                        }
+                    }
+                    int nxt = (cur_rep + 1) % 3;
+                    g_local_repeat.store(nxt);
+                    RM rm = (nxt == 1) ? RM::List : ((nxt == 2) ? RM::Track : RM::None);
+                    try { sess.TryChangeAutoRepeatModeAsync(rm).get(); } catch (...) {}
+                }
+            } else if (cmd != 0 && cmd <= 3) {
                 INPUT inp[2] = {};
                 WORD vk = cmd == 1 ? VK_MEDIA_PREV_TRACK : (cmd == 2 ? VK_MEDIA_PLAY_PAUSE : VK_MEDIA_NEXT_TRACK);
                 inp[0].type = INPUT_KEYBOARD; inp[0].ki.wVk = vk;
@@ -507,6 +539,22 @@ static void gsmtc_worker() {
                         next.can_prev = ctrls.IsPreviousEnabled();
                         next.can_next = ctrls.IsNextEnabled();
                         next.can_seek = ctrls.IsPlaybackPositionEnabled();
+                        next.can_shuffle = ctrls.IsShuffleEnabled();
+                        next.can_repeat = ctrls.IsRepeatEnabled();
+                    }
+                    if (auto sh = pb.IsShuffleActive()) {
+                        next.has_shuffle_state = true;
+                        next.shuffle_active = sh.Value();
+                        g_local_shuffle.store(next.shuffle_active);
+                    } else {
+                        next.shuffle_active = g_local_shuffle.load();
+                    }
+                    if (auto rp = pb.AutoRepeatMode()) {
+                        using RM = winrt::Windows::Media::MediaPlaybackAutoRepeatMode;
+                        next.repeat_mode = (rp.Value() == RM::List) ? 1 : ((rp.Value() == RM::Track) ? 2 : 0);
+                        g_local_repeat.store(next.repeat_mode);
+                    } else {
+                        next.repeat_mode = g_local_repeat.load();
                     }
                 }
                 uint64_t tk = hash_key(next.title, next.artist);
@@ -831,9 +879,9 @@ static void visualizer_worker() {
     std::array<float, FFT_N> hann{};
     for (int i = 0; i < FFT_N; ++i) hann[i] = 0.5f * (1.0f - cosf(2.0f * kPi * i / (FFT_N - 1)));
 
-    // 10 logarithmic frequency bands (Hz): sub-bass -> air/treble
+    // 16 logarithmic frequency bands (Hz): sub-bass -> air/treble
     static constexpr float kBandEdges[VIS_BARS + 1] = {
-        40.0f, 85.0f, 155.0f, 270.0f, 460.0f, 800.0f, 1400.0f, 2500.0f, 4500.0f, 8000.0f, 13000.0f
+        40.0f, 65.0f, 100.0f, 155.0f, 235.0f, 355.0f, 530.0f, 790.0f, 1180.0f, 1750.0f, 2600.0f, 3850.0f, 5600.0f, 8000.0f, 11000.0f, 14500.0f, 18000.0f
     };
     // Per-band dB normalization (ported from fursonek/smooth audio.rs):
     // SPAN = 22 dB dynamic range, FAINT = -38 dB floor so quiet noise stays quiet.
@@ -1038,6 +1086,158 @@ static std::wstring fmt_time(int64_t ms) {
     wchar_t b[32]; swprintf_s(b, L"%lld:%02lld", m, s); return b;
 }
 
+// ---------- Local persisted Favorites ("Me gusta" / Heart) ----------
+static std::unordered_set<std::wstring> g_liked_tracks;
+static bool g_liked_loaded = false;
+
+static std::wstring liked_file_path() {
+    std::wstring d = cfg::dir_path();
+    return d.empty() ? L"" : (d + L"\\liked.txt");
+}
+static std::wstring make_track_id(const std::wstring &title, const std::wstring &artist) {
+    return lower_w(trim_w(title)) + L"\t" + lower_w(trim_w(artist));
+}
+static void ensure_liked_loaded() {
+    if (g_liked_loaded) return;
+    g_liked_loaded = true;
+    std::wstring p = liked_file_path();
+    if (p.empty()) return;
+    HANDLE hf = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz{};
+    if (GetFileSizeEx(hf, &sz) && sz.QuadPart > 0 && sz.QuadPart < 2 * 1024 * 1024) {
+        std::string buf((size_t)sz.QuadPart, '\0');
+        DWORD rd = 0;
+        if (ReadFile(hf, buf.data(), (DWORD)buf.size(), &rd, nullptr)) {
+            buf.resize(rd);
+            std::wstringstream ss(w_from_utf8(buf));
+            std::wstring line;
+            while (std::getline(ss, line)) {
+                if (!line.empty() && line.back() == L'\r') line.pop_back();
+                if (!line.empty()) g_liked_tracks.insert(line);
+            }
+        }
+    }
+    CloseHandle(hf);
+}
+static void save_liked_tracks() {
+    std::wstring p = liked_file_path();
+    if (p.empty()) return;
+    std::string out;
+    for (const auto &k : g_liked_tracks) {
+        out += utf8_from_w(k);
+        out.push_back('\n');
+    }
+    std::wstring tmp = p + L".tmp";
+    HANDLE hf = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(hf, out.data(), (DWORD)out.size(), &wr, nullptr);
+    CloseHandle(hf);
+    if (ok) MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    else DeleteFileW(tmp.c_str());
+}
+static bool is_track_liked(const std::wstring &title, const std::wstring &artist) {
+    if (title.empty()) return false;
+    ensure_liked_loaded();
+    return g_liked_tracks.count(make_track_id(title, artist)) > 0;
+}
+static bool toggle_track_liked(const std::wstring &title, const std::wstring &artist) {
+    if (title.empty()) return false;
+    ensure_liked_loaded();
+    std::wstring id = make_track_id(title, artist);
+    bool liked = false;
+    if (g_liked_tracks.count(id)) g_liked_tracks.erase(id);
+    else { g_liked_tracks.insert(id); liked = true; }
+    save_liked_tracks();
+    return liked;
+}
+
+// ---------- Taskbar Interactive Controls & Hitboxes ----------
+struct TbHit {
+    int id = 0; // 1=shuffle, 2=prev, 3=play, 4=next, 5=repeat, 6=like, 10=seekbar
+    RECT rc{};
+};
+static std::vector<TbHit> g_tb_hits;
+static RECT g_tb_seek_rc{};
+static bool g_tb_has_seek = false;
+static bool g_tb_drag_seek = false;
+static float g_tb_drag_ratio = 0.0f;
+static int g_tb_hover_id = 0;
+static ui::Spring g_tb_like_pulse = ui::Spring::bounce(1.0f);
+static ui::Spring g_tb_play_pulse = ui::Spring::bounce(1.0f);
+
+static std::vector<int> tb_enabled_buttons(const cfg::Settings &sc) {
+    std::vector<int> b;
+    if (!sc.media_tb_show_controls) return b;
+    bool seen[7] = {};
+    auto try_add = [&](char ch) {
+        int id = 0; bool en = false;
+        if (ch == 'S') { id = 1; en = sc.media_tb_btn_shuffle; }
+        else if (ch == 'P') { id = 2; en = sc.media_tb_btn_prev; }
+        else if (ch == 'K') { id = 3; en = sc.media_tb_btn_play; }
+        else if (ch == 'N') { id = 4; en = sc.media_tb_btn_next; }
+        else if (ch == 'R') { id = 5; en = sc.media_tb_btn_repeat; }
+        else if (ch == 'L') { id = 6; en = sc.media_tb_btn_like; }
+        if (id > 0 && en && !seen[id]) { seen[id] = true; b.push_back(id); }
+    };
+    for (char c : sc.media_tb_btn_order) try_add((char)toupper((unsigned char)c));
+    for (char c : std::string("SPKNRL")) try_add(c);
+    return b;
+}
+
+struct TbDeckMetrics {
+    std::vector<int> btns;
+    float btn_w = 22.0f;
+    float btn_gap = 2.0f;
+    float btns_w = 0.0f;
+    float time_col_w = 32.0f;
+    float prog_w = 0.0f;
+    float bar_w = 136.0f;
+    float deck_w = 0.0f;
+    bool has_deck = false;
+    bool stacked = true;
+    bool stacked_inv = false;
+    bool edge_bar = false;
+    bool top_bar = false;
+};
+
+static TbDeckMetrics measure_tb_deck(const cfg::Settings &sc) {
+    TbDeckMetrics m;
+    m.btns = tb_enabled_buttons(sc);
+    m.btn_w = (float)std::clamp(sc.media_tb_btn_box_w, 16, 36);
+    m.btn_gap = (float)std::clamp(sc.media_tb_btn_gap, 0, 12);
+    m.bar_w = (float)std::clamp(sc.media_tb_progress_width, 44, 280);
+    m.time_col_w = std::clamp(sc.media_tb_time_size * 3.15f, 26.0f, 44.0f);
+    if (!m.btns.empty()) {
+        m.btns_w = (float)m.btns.size() * m.btn_w + (float)(m.btns.size() - 1) * m.btn_gap;
+    }
+    bool show_p = sc.media_tb_show_progress;
+    bool show_t = sc.media_tb_show_time;
+    m.top_bar = (sc.media_tb_progress_style == "top");
+    m.edge_bar = m.top_bar || (sc.media_tb_progress_style == "bottom");
+    m.stacked_inv = (sc.media_tb_progress_style == "stacked-inv");
+    m.stacked = m.stacked_inv || (sc.media_tb_progress_style == "stacked");
+
+    if (m.edge_bar) {
+        float time_w = show_t ? (m.time_col_w * 2.15f) : 0.0f;
+        m.prog_w = time_w;
+        m.deck_w = m.btns_w + (m.btns_w > 0 && time_w > 0 ? 8.0f : 0.0f) + time_w;
+    } else {
+        if (show_p && show_t) m.prog_w = m.time_col_w + 5.0f + m.bar_w + 5.0f + m.time_col_w;
+        else if (show_p) m.prog_w = m.bar_w;
+        else if (show_t) m.prog_w = m.time_col_w * 2.15f;
+
+        if (m.stacked) {
+            m.deck_w = std::max(m.btns_w, m.prog_w);
+        } else {
+            m.deck_w = m.btns_w + (m.btns_w > 0 && m.prog_w > 0 ? 10.0f : 0.0f) + m.prog_w;
+        }
+    }
+    m.has_deck = (m.deck_w > 0.0f);
+    return m;
+}
+
 // ---------- UI State ----------
 static ui::D2DEngine g_eng;
 static ui::Surface g_surf, g_tb_surf;
@@ -1054,7 +1254,9 @@ static UINT g_frame_ms = 16;
 static int g_last_win_y = -99999, g_last_alpha = -1;
 static bool g_tb_fs_hidden = false;
 static float g_vis[VIS_BARS] = {};
+static float g_vis_peak[VIS_BARS] = {};
 static int g_tb_w = 220;
+static int g_tb_h = TB_H;
 
 static ui::FluentTransition g_open_tr;
 static ui::Spring g_hover_x = ui::Spring::follow(224.0f);
@@ -1075,13 +1277,41 @@ static int compute_tb_width(bool media_available) {
     bool show_lyr = media_available && sc.media_lyrics_mode == "left";
     float lyr_w = (float)std::clamp(sc.media_lyrics_width, 100, 280);
     float left_part = show_lyr ? (lyr_w + 10.0f) : 0.0f;
-    float tw = (float)std::clamp(sc.media_title_max_w, 140, 420);
-    float vw = sc.media_show_wave ? (8.0f + VIS_AREA_W) : 0.0f;
+    auto dm = measure_tb_deck(sc);
+    bool show_cover = sc.media_tb_show_cover;
+    bool show_title = sc.media_tb_show_title;
+    if (!show_cover && !show_title && !dm.has_deck && !sc.media_show_wave) show_title = true;
+
+    float tb_h = (float)std::clamp(sc.media_tb_height, 28, 46);
+    float cov_sz = std::min((float)std::clamp(sc.media_tb_cover_size, 18, 40), tb_h - 4.0f);
+    float pad_x = (float)std::clamp(sc.media_tb_padding_x, 2, 18);
+    float gap = (float)std::clamp(sc.media_tb_section_gap, 4, 20);
+
+    float total = pad_x + left_part;
+    bool prev_el = false;
+    if (show_cover) { total += cov_sz; prev_el = true; }
+    if (show_title) {
+        if (prev_el) total += gap;
+        total += (float)std::clamp(sc.media_title_max_w, 100, 420);
+        prev_el = true;
+    }
+    if (dm.has_deck) {
+        if (prev_el) total += gap;
+        total += dm.deck_w;
+        prev_el = true;
+    }
+    bool wave_inline = sc.media_show_wave && (sc.media_wave_pos != "behind");
+    float wave_w = wave_inline ? (float)std::clamp(sc.media_wave_width, 32, 120) : 0.0f;
+    if (wave_inline) {
+        if (prev_el) total += gap;
+        total += wave_w;
+    }
+    total += pad_x;
     // Rock-solid constant width whenever a player is active -> ZERO SetWindowPos jump/flicker on track skips!
-    return (int)ceilf(6.0f + left_part + 32.0f + 8.0f + tw + vw + 6.0f);
+    return std::max(56, (int)ceilf(total));
 }
 
-static void layout_taskbar(int w) {
+static void layout_taskbar(int w, int h) {
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!taskbar || !g_tb_hwnd) return;
     if (cfg::get().media_hide_fullscreen && ui::is_fullscreen_on(taskbar)) {
@@ -1098,12 +1328,13 @@ static void layout_taskbar(int w) {
     HWND tray = FindWindowExW(taskbar, nullptr, L"TrayNotifyWnd", nullptr);
     if (tray) { RECT rr{}; if (GetWindowRect(tray, &rr) && rr.left > tr.left) x = rr.left - w - 6; }
     if (x < tr.left) x = tr.left;
-    int y = tr.top + ((tr.bottom - tr.top) - TB_H) / 2;
+    int y = tr.top + ((tr.bottom - tr.top) - h) / 2;
     RECT cur{};
-    if (!g_tb_shown || !GetWindowRect(g_tb_hwnd, &cur) || cur.left != x || cur.top != y || (cur.right - cur.left) != w) {
-        SetWindowPos(g_tb_hwnd, HWND_TOPMOST, x, y, w, TB_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (!g_tb_shown || !GetWindowRect(g_tb_hwnd, &cur) || cur.left != x || cur.top != y || (cur.right - cur.left) != w || (cur.bottom - cur.top) != h) {
+        SetWindowPos(g_tb_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         g_tb_shown = true;
         g_tb_w = w;
+        g_tb_h = h;
     } else {
         bool above = false; int steps = 0;
         HWND hw = GetWindow(taskbar, GW_HWNDPREV);
@@ -1126,11 +1357,13 @@ static uint64_t g_tb_last_track = 0;
 static float g_tb_visual_left = 0.0f; // Live right-anchored cluster left edge (for popup alignment!)
 // Cached DirectWrite measurements (avoids CreateTextLayout every frame!)
 static std::wstring g_c_title, g_c_artist, g_c_lyr;
+static int g_c_tsz = 0, g_c_asz = 0;
+static bool g_c_show_art = true;
 static float g_c_tw = 120.0f, g_c_lyr_w = 0.0f;
 static bool g_c_lyr_multi = false;
 static float g_c_last_lyr_box = -1.0f;
 static ULONGLONG g_last_layout_ms = 0;
-static int g_last_tb_w = 0;
+static int g_last_tb_w = 0, g_last_tb_h = 0;
 
 static void render_taskbar(float dt) {
     ULONGLONG now_ms = GetTickCount64();
@@ -1140,6 +1373,7 @@ static void render_taskbar(float dt) {
     }
     auto snap = get_snap();
     double now_s = ui::now_sec();
+    int64_t cur_ms = live_pos_ms(snap, now_s);
     uint64_t tk = snap.available ? hash_key(snap.title, snap.artist) : 0;
     if (tk != g_tb_last_track) {
         g_tb_last_track = tk;
@@ -1153,7 +1387,8 @@ static void render_taskbar(float dt) {
 
     const auto &sc = cfg::get();
     bool show_tb_lyr = snap.available && snap.playing && sc.media_lyrics_mode == "left";
-    std::wstring lyr = show_tb_lyr ? lyric_at_s(snap.lyr_key, live_pos_ms(snap, now_s) / 1000.0) : std::wstring{};
+    std::wstring cur_lyr_all = snap.available ? lyric_at_s(snap.lyr_key, cur_ms / 1000.0) : std::wstring{};
+    std::wstring lyr = show_tb_lyr ? cur_lyr_all : std::wstring{};
     if (lyr != g_tb_lyric) {
         g_tb_lyric = lyr;
         g_tb_verse_p.snap(0.0f);
@@ -1162,15 +1397,25 @@ static void render_taskbar(float dt) {
     g_tb_verse_p.step_norm(dt);
     float lyr_vp = std::clamp(g_tb_verse_p.value, 0.0f, 1.0f);
 
+    // Export local-only now-playing snapshot so Settings live preview renders the actual song!
+    ui::save_now_playing(snap.available, snap.playing, cur_ms, snap.dur_ms, snap.thumb_key,
+                         snap.title, snap.artist, cur_lyr_all, snap.thumb);
+
     int tb_w = compute_tb_width(snap.available);
-    if (tb_w != g_last_tb_w || now_ms - g_last_layout_ms > 250) {
-        layout_taskbar(tb_w);
+    int tb_h = std::clamp(sc.media_tb_height, 28, 46);
+    if (tb_w != g_last_tb_w || tb_h != g_last_tb_h || now_ms - g_last_layout_ms > 250) {
+        layout_taskbar(tb_w, tb_h);
         g_last_tb_w = tb_w;
+        g_last_tb_h = tb_h;
         g_last_layout_ms = now_ms;
     }
-    g_tb_surf.resize(tb_w, TB_H);
+    g_tb_surf.resize(tb_w, tb_h);
     POINT pt; GetCursorPos(&pt); RECT rc{};
     g_tb_hover = GetWindowRect(g_tb_hwnd, &rc) && PtInRect(&rc, pt);
+    if (!g_tb_hover && !g_tb_drag_seek) g_tb_hover_id = 0;
+
+    g_tb_like_pulse.step_norm(dt);
+    g_tb_play_pulse.step_norm(dt);
 
     std::array<float, VIS_BARS> tb{};
     {
@@ -1182,10 +1427,15 @@ static void render_taskbar(float dt) {
         float target = active ? tb[i] : 0.0f;
         float speed = target > g_vis[i] ? 28.0f : 10.0f;
         g_vis[i] += (target - g_vis[i]) * (1.0f - expf(-dt * speed));
+        if (g_vis[i] >= g_vis_peak[i]) g_vis_peak[i] = g_vis[i];
+        else g_vis_peak[i] = std::max(g_vis[i], g_vis_peak[i] - dt * 0.55f);
     }
 
     if (!g_tb_surf.begin()) return;
     g_tb_surf.clear(0, 0, 0, 0);
+    g_tb_hits.clear();
+    g_tb_has_seek = false;
+
     g_tb_surf.update_art(snap.thumb, snap.thumb_key);
     if (sc.media_art_crossfade) g_tb_surf.step_art_fade(dt);
     else g_tb_surf.art_fade = 1.0f;
@@ -1193,90 +1443,351 @@ static void render_taskbar(float dt) {
 
     bool tb_dark = g_theme.taskbar_dark;
     float tgt_r = g_theme.ar, tgt_g = g_theme.ag, tgt_b = g_theme.ab;
-    g_tb_surf.art_accent(tb_dark, g_theme.ar, g_theme.ag, g_theme.ab, tgt_r, tgt_g, tgt_b);
-    // Smooth accent color glide across track transitions!
+    if (sc.accent_mode == "album-shared") {
+        g_tb_surf.art_accent(tb_dark, g_theme.ar, g_theme.ag, g_theme.ab, tgt_r, tgt_g, tgt_b);
+    } else {
+        ui::ensure_accent_contrast(tb_dark, tgt_r, tgt_g, tgt_b);
+    }
     float ck = 1.0f - expf(-std::clamp(dt, 0.001f, 0.050f) * 8.0f);
     if (!g_tb_ac_init) { g_tb_ac_r = tgt_r; g_tb_ac_g = tgt_g; g_tb_ac_b = tgt_b; g_tb_ac_init = true; }
     else { g_tb_ac_r += (tgt_r - g_tb_ac_r) * ck; g_tb_ac_g += (tgt_g - g_tb_ac_g) * ck; g_tb_ac_b += (tgt_b - g_tb_ac_b) * ck; }
     float ac_r = g_tb_ac_r, ac_g = g_tb_ac_g, ac_b = g_tb_ac_b;
 
-    // Use SystemUsesLightTheme (taskbar_dark) so text is ALWAYS crisp in both dark & light taskbar!
     float fg = tb_dark ? 1.0f : 0.08f;
     float sec_a = tb_dark ? 0.62f : 0.56f;
-    // Measure actual title/artist width (cached!) and glide smoothly RIGHT-anchored inside the fixed window.
-    float max_tw = (float)std::clamp(sc.media_title_max_w, 140, 420);
+    float alb_r = ac_r, alb_g = ac_g, alb_b = ac_b;
+    g_tb_surf.art_accent(tb_dark, g_theme.win_ar, g_theme.win_ag, g_theme.win_ab, alb_r, alb_g, alb_b);
+    float win_r = g_theme.win_ar, win_g = g_theme.win_ag, win_b = g_theme.win_ab;
+    ui::ensure_accent_contrast(tb_dark, win_r, win_g, win_b);
+
+    auto resolve_col = [&](const std::string &mode, const std::string &hex,
+                           float def_r, float def_g, float def_b,
+                           float &or_, float &og, float &ob) {
+        if (mode == "global" || mode == "accent") { or_ = ac_r; og = ac_g; ob = ac_b; return; }
+        if (mode == "album") { or_ = alb_r; og = alb_g; ob = alb_b; return; }
+        if (mode == "windows") { or_ = win_r; og = win_g; ob = win_b; return; }
+        if (mode == "custom" && cfg::Settings::parse_hex_color(hex, or_, og, ob)) return;
+        or_ = def_r; og = def_g; ob = def_b;
+    };
+
+    float txt_r, txt_g, txt_b;
+    resolve_col(sc.media_tb_text_color_mode, sc.media_tb_text_color_hex, fg, fg, fg, txt_r, txt_g, txt_b);
+
+    float ic_r, ic_g, ic_b;
+    resolve_col(sc.media_tb_icon_color_mode, sc.media_tb_icon_color_hex, fg, fg, fg, ic_r, ic_g, ic_b);
+
+    float act_r, act_g, act_b;
+    if (sc.media_tb_active_color_mode == "global" && !sc.media_tb_active_color_hex.empty()) {
+        cfg::Settings::parse_hex_color(sc.media_tb_active_color_hex, act_r, act_g, act_b);
+    } else {
+        resolve_col(sc.media_tb_active_color_mode, sc.media_tb_active_color_hex, ac_r, ac_g, ac_b, act_r, act_g, act_b);
+    }
+
+    float pfg_r, pfg_g, pfg_b;
+    if (sc.media_tb_prog_fg_mode == "global" && !sc.media_tb_prog_fg_hex.empty()) {
+        cfg::Settings::parse_hex_color(sc.media_tb_prog_fg_hex, pfg_r, pfg_g, pfg_b);
+    } else {
+        resolve_col(sc.media_tb_prog_fg_mode, sc.media_tb_prog_fg_hex, ac_r, ac_g, ac_b, pfg_r, pfg_g, pfg_b);
+    }
+
+    float pbg_r = fg, pbg_g = fg, pbg_b = fg, pbg_a = tb_dark ? 0.22f : 0.18f;
+    if (sc.media_tb_prog_bg_mode == "auto" && !sc.media_tb_prog_bg_hex.empty()) {
+        if (cfg::Settings::parse_hex_color(sc.media_tb_prog_bg_hex, pbg_r, pbg_g, pbg_b)) pbg_a = 0.88f;
+    } else if (sc.media_tb_prog_bg_mode != "auto") {
+        resolve_col(sc.media_tb_prog_bg_mode, sc.media_tb_prog_bg_hex, fg, fg, fg, pbg_r, pbg_g, pbg_b);
+        pbg_a = (sc.media_tb_prog_bg_mode == "custom") ? 0.88f : 0.28f;
+    }
+
+    float wav_r, wav_g, wav_b;
+    resolve_col(sc.media_tb_wave_color_mode, sc.media_tb_wave_color_hex, ac_r, ac_g, ac_b, wav_r, wav_g, wav_b);
+
+    float lyr_r, lyr_g, lyr_b;
+    resolve_col(sc.media_tb_lyrics_color_mode, sc.media_tb_lyrics_color_hex, ac_r, ac_g, ac_b, lyr_r, lyr_g, lyr_b);
+
+    auto dm = measure_tb_deck(sc);
+    bool show_cover = sc.media_tb_show_cover;
+    bool show_title = sc.media_tb_show_title;
+    if (!show_cover && !show_title && !dm.has_deck && !sc.media_show_wave) show_title = true;
+
+    float max_tw = (float)std::clamp(sc.media_title_max_w, 100, 420);
     float cfg_lyr_w = (float)std::clamp(sc.media_lyrics_width, 100, 280);
+    float tsz = (float)std::clamp(sc.media_tb_title_size, 9, 18);
+    float asz = (float)std::clamp(sc.media_tb_artist_size, 8, 16);
+    float time_sz = (float)std::clamp(sc.media_tb_time_size, 8, 15);
     std::wstring title = snap.available && !snap.title.empty() ? snap.title : L"Media";
     std::wstring artist = snap.available && !snap.artist.empty() ? snap.artist : (snap.available ? L"Playing" : L"No player");
-    if (title != g_c_title || artist != g_c_artist) {
-        g_c_title = title;
-        g_c_artist = artist;
-        g_c_tw = std::clamp(std::max(g_tb_surf.measure(title, 12.5f, 500), g_tb_surf.measure(artist, 11.5f, 400)) + 2.0f, 38.0f, max_tw);
+    if (title != g_c_title || artist != g_c_artist || sc.media_tb_title_size != g_c_tsz || sc.media_tb_artist_size != g_c_asz || sc.media_tb_show_artist != g_c_show_art) {
+        g_c_title = title; g_c_artist = artist; g_c_tsz = sc.media_tb_title_size; g_c_asz = sc.media_tb_artist_size; g_c_show_art = sc.media_tb_show_artist;
+        float mw = g_tb_surf.measure(title, tsz, 500);
+        if (sc.media_tb_show_artist) mw = std::max(mw, g_tb_surf.measure(artist, asz, 400));
+        g_c_tw = std::clamp(mw + 2.0f, 38.0f, max_tw);
     }
     if (!g_tb_tw_init) { g_tb_text_w.snap(g_c_tw); g_tb_tw_init = true; }
     else g_tb_text_w.target = std::min(g_c_tw, max_tw);
-    bool tw_moving = g_tb_text_w.step(dt);
-    float cur_tw = std::clamp(g_tb_text_w.value, 38.0f, max_tw);
+    bool tw_moving = show_title ? g_tb_text_w.step(dt) : false;
+    float cur_tw = show_title ? std::clamp(g_tb_text_w.value, 38.0f, max_tw) : 0.0f;
 
-    float vx0 = (float)tb_w - (sc.media_show_wave ? VIS_AREA_W : 0.0f) - 6.0f;
-    float text_x_raw = vx0 - (sc.media_show_wave ? ui::ds::SP_SM : 0.0f) - cur_tw;
-    float cover_sz = 32.0f, cover_y = (TB_H - cover_sz) * 0.5f;
-    float cover_x_raw = text_x_raw - ui::ds::SP_SM - cover_sz;
-    // Subpixel glide while moving (silky smooth!), pixel-snap when settled (razor sharp!).
+    float pad_x = (float)std::clamp(sc.media_tb_padding_x, 2, 18);
+    float gap = (float)std::clamp(sc.media_tb_section_gap, 4, 20);
+    float cover_sz = std::min((float)std::clamp(sc.media_tb_cover_size, 18, 40), (float)tb_h - 4.0f);
+    float cover_y = ((float)tb_h - cover_sz) * 0.5f;
+    if (dm.edge_bar && sc.media_tb_show_progress) cover_y += dm.top_bar ? 1.5f : -1.5f;
+
+    bool wave_behind = sc.media_show_wave && (sc.media_wave_pos == "behind");
+    bool wave_left = sc.media_show_wave && (sc.media_wave_pos == "left");
+    bool wave_right = sc.media_show_wave && !wave_behind && !wave_left;
+    float wave_w = (wave_left || wave_right) ? (float)std::clamp(sc.media_wave_width, 32, 120) : 0.0f;
+
+    // Right-to-left anchored layout supporting cover_pos = left | center | right and wave_pos = right | left | behind
+    float cursor = (float)tb_w - pad_x;
+    float vx0 = cursor, deck_x = cursor, text_x_raw = cursor, cover_x_raw = cursor;
+    bool has_right = false;
+    auto place = [&](float w, float &out_x, bool snap_px) {
+        if (has_right) cursor -= gap;
+        cursor -= w;
+        out_x = snap_px ? floorf(cursor) : cursor;
+        has_right = true;
+    };
+
+    if (wave_right) place(wave_w, vx0, true);
+    if (show_cover && sc.media_tb_cover_pos == "right") place(cover_sz, cover_x_raw, false);
+    if (dm.has_deck) place(dm.deck_w, deck_x, true);
+    if (show_cover && sc.media_tb_cover_pos == "center") place(cover_sz, cover_x_raw, false);
+    if (show_title) place(cur_tw, text_x_raw, false);
+    if (show_cover && sc.media_tb_cover_pos != "right" && sc.media_tb_cover_pos != "center") place(cover_sz, cover_x_raw, false);
+    if (wave_left) place(wave_w, vx0, true);
+
     float text_x = tw_moving ? text_x_raw : floorf(text_x_raw);
     float cover_x = tw_moving ? cover_x_raw : floorf(cover_x_raw);
-    float lyr_right = cover_x - 10.0f;
-    float lyr_x = std::max(6.0f, lyr_right - cfg_lyr_w);
+    float cluster_left = cursor;
+    float lyr_right = cluster_left - 10.0f;
+    float lyr_x = std::max(pad_x, lyr_right - cfg_lyr_w);
     float lyr_w = std::max(0.0f, lyr_right - lyr_x);
-    g_tb_visual_left = cover_x;
+    g_tb_visual_left = cluster_left;
 
-    // Hover highlight hugs the active pill cluster cleanly.
+    // Pill background (transparent | pill | custom) + hover highlight + optional border
+    float pill_hx = (show_tb_lyr && !g_tb_lyric.empty()) ? (lyr_x - 4.0f) : std::max(0.5f, cluster_left - pad_x);
+    float pill_hw = (float)tb_w - pill_hx - 0.5f;
+    float pill_rad = ui::item_radius();
+    if (sc.media_tb_bg_mode == "pill") {
+        if (tb_dark) g_tb_surf.fill_round(pill_hx, 1.5f, pill_hw, (float)tb_h - 3.0f, pill_rad, 0x18/255.f, 0x19/255.f, 0x1E/255.f, sc.media_tb_bg_opacity);
+        else         g_tb_surf.fill_round(pill_hx, 1.5f, pill_hw, (float)tb_h - 3.0f, pill_rad, 1.0f, 1.0f, 1.0f, sc.media_tb_bg_opacity);
+    } else if (sc.media_tb_bg_mode == "album") {
+        g_tb_surf.fill_round(pill_hx, 1.5f, pill_hw, (float)tb_h - 3.0f, pill_rad, alb_r * 0.45f, alb_g * 0.45f, alb_b * 0.45f, sc.media_tb_bg_opacity);
+    } else if (sc.media_tb_bg_mode == "windows") {
+        g_tb_surf.fill_round(pill_hx, 1.5f, pill_hw, (float)tb_h - 3.0f, pill_rad, win_r * 0.45f, win_g * 0.45f, win_b * 0.45f, sc.media_tb_bg_opacity);
+    } else if (sc.media_tb_bg_mode == "custom") {
+        float br = 0.10f, bg = 0.10f, bb = 0.12f;
+        cfg::Settings::parse_hex_color(sc.media_tb_bg_hex, br, bg, bb);
+        g_tb_surf.fill_round(pill_hx, 1.5f, pill_hw, (float)tb_h - 3.0f, pill_rad, br, bg, bb, sc.media_tb_bg_opacity);
+    }
     if (g_tb_hover) {
-        float hx = (show_tb_lyr && !g_tb_lyric.empty()) ? (lyr_x - 4.0f) : (cover_x - 6.0f);
-        g_tb_surf.fill_round(hx, 2.5f, (float)tb_w - hx - 0.5f, (float)TB_H - 5.0f, ui::item_radius(), fg, fg, fg, tb_dark ? ui::ds::HOVER_DARK : ui::ds::HOVER_LIGHT);
+        g_tb_surf.fill_round(pill_hx, 1.5f, pill_hw, (float)tb_h - 3.0f, pill_rad, fg, fg, fg, tb_dark ? ui::ds::HOVER_DARK : ui::ds::HOVER_LIGHT);
+    }
+    if (sc.media_tb_border) {
+        g_tb_surf.stroke_round(pill_hx + 0.5f, 2.0f, pill_hw - 1.0f, (float)tb_h - 4.0f, pill_rad, 1.0f, fg, fg, fg, tb_dark ? 0.16f : 0.14f);
     }
 
-    // Multi-line wrapped lyric box directly LEFT of album cover (cached width measurement!).
+    // Ambient background visualizer ("behind" mode: vis_taskbar / cava-bg style glowing behind the pill!)
+    if (wave_behind) {
+        g_tb_surf.draw_visualizer(sc.media_wave_style, g_vis, g_vis_peak, VIS_BARS, sc.media_wave_bands,
+            pill_hx + 4.0f, 3.0f, std::max(20.0f, pill_hw - 8.0f), (float)tb_h - 6.0f,
+            (float)sc.media_wave_bar_w, sc.media_wave_peaks, wav_r, wav_g, wav_b, active ? 0.32f : 0.12f);
+    }
+
+    // Multi-line wrapped lyric box LEFT of cluster
     if (show_tb_lyr && !g_tb_lyric.empty() && lyr_w >= 80.0f) {
         std::wstring disp_lyr = sc.media_lyrics_icon ? (L"\u266A " + g_tb_lyric) : g_tb_lyric;
         if (disp_lyr != g_c_lyr || fabsf(lyr_w - g_c_last_lyr_box) > 2.0f) {
-            g_c_lyr = disp_lyr;
-            g_c_last_lyr_box = lyr_w;
+            g_c_lyr = disp_lyr; g_c_last_lyr_box = lyr_w;
             g_c_lyr_multi = sc.media_lyrics_two_lines && g_tb_surf.measure(disp_lyr, 12.0f, 500) > (lyr_w - 4.0f);
         }
         float fsz = g_c_lyr_multi ? 11.0f : 12.0f;
         float lh = g_c_lyr_multi ? 13.0f : 16.0f;
         if (sc.media_lyrics_two_lines) {
-            g_tb_surf.text_wrap(disp_lyr, lyr_x, 0.0f, lyr_w, (float)TB_H, fsz, 500, 2, lh, ac_r, ac_g, ac_b, 0.96f * lyr_vp);
+            g_tb_surf.text_wrap(disp_lyr, lyr_x, 0.0f, lyr_w, (float)tb_h, fsz, 500, 2, lh, lyr_r, lyr_g, lyr_b, 0.96f * lyr_vp);
         } else {
-            g_tb_surf.text(disp_lyr, lyr_x, 0.0f, lyr_w, (float)TB_H, 12.0f, 500, 2, ac_r, ac_g, ac_b, 0.96f * lyr_vp);
+            g_tb_surf.text(disp_lyr, lyr_x, 0.0f, lyr_w, (float)tb_h, 12.0f, 500, 2, lyr_r, lyr_g, lyr_b, 0.96f * lyr_vp);
         }
     }
 
-    // Tight 32x32 rounded album cover with smooth crossfade
-    float r_th = ui::thumb_radius();
-    if (!g_tb_surf.draw_art(cover_x, cover_y, cover_sz, cover_sz, r_th, 1.0f)) {
-        g_tb_surf.fill_round(cover_x, cover_y, cover_sz, cover_sz, r_th, ac_r, ac_g, ac_b, tb_dark ? 0.28f : 0.18f);
-        g_tb_surf.icon_music_note(cover_x + cover_sz * 0.5f, TB_H * 0.5f, 16.0f, ac_r, ac_g, ac_b, 1.0f);
-    } else {
-        g_tb_surf.stroke_round(cover_x + 0.5f, cover_y + 0.5f, cover_sz - 1.0f, cover_sz - 1.0f, r_th, ui::ds::BORDER_W, fg, fg, fg, tb_dark ? 0.16f : 0.12f);
+    // Album cover with customizable size, corner radius (0=square .. 20=circle) and optional border
+    if (show_cover) {
+        float r_th = std::min((float)sc.media_tb_cover_radius, cover_sz * 0.5f);
+        if (!g_tb_surf.draw_art(cover_x, cover_y, cover_sz, cover_sz, r_th, 1.0f)) {
+            g_tb_surf.fill_round(cover_x, cover_y, cover_sz, cover_sz, r_th, ac_r, ac_g, ac_b, tb_dark ? 0.28f : 0.18f);
+            g_tb_surf.icon_music_note(cover_x + cover_sz * 0.5f, cover_y + cover_sz * 0.5f, cover_sz * 0.5f, ac_r, ac_g, ac_b, 1.0f);
+        } else if (sc.media_tb_cover_border) {
+            g_tb_surf.stroke_round(cover_x + 0.5f, cover_y + 0.5f, cover_sz - 1.0f, cover_sz - 1.0f, r_th, ui::ds::BORDER_W, fg, fg, fg, tb_dark ? 0.16f : 0.12f);
+        }
     }
 
-    g_tb_surf.text(title, text_x, 6.0f, cur_tw, 16.0f, 12.5f, 500, 0, fg, fg, fg, 0.96f * meta_a);
-    g_tb_surf.text(artist, text_x, 21.0f, cur_tw, 16.0f, 11.5f, 400, 0, fg, fg, fg, sec_a * meta_a);
-
-    // Album-art-colored WASAPI FFT bars
-    if (sc.media_show_wave) {
-        int nb = std::clamp(sc.media_wave_bands, 6, VIS_BARS);
-        float gap = std::clamp((VIS_AREA_W - nb * VIS_BW) / (float)std::max(1, nb - 1), 1.0f, 3.0f);
-        float total = nb * VIS_BW + (nb - 1) * gap;
-        float start = vx0 + (VIS_AREA_W - total) * 0.5f;
-        for (int i = 0; i < nb; ++i) {
-            int bi = (i * VIS_BARS) / nb;
-            float bh = 3.0f + std::clamp(g_vis[bi], 0.0f, 1.0f) * 20.0f;
-            float bx = start + i * (VIS_BW + gap);
-            g_tb_surf.fill_round(bx, TB_H * 0.5f - bh * 0.5f, VIS_BW, bh, VIS_BW * 0.5f, ac_r, ac_g, ac_b, active ? 0.94f : 0.35f);
+    // Title & optional Artist with customizable font sizes and color
+    if (show_title) {
+        float y_shift = (dm.edge_bar && sc.media_tb_show_progress) ? (dm.top_bar ? 1.5f : -1.5f) : 0.0f;
+        if (sc.media_tb_show_artist) {
+            float line1_h = tsz + 4.0f;
+            float line2_h = asz + 4.0f;
+            float block_h = line1_h + line2_h - 2.0f;
+            float y0 = ((float)tb_h - block_h) * 0.5f + y_shift;
+            g_tb_surf.text(title, text_x, y0, cur_tw, line1_h, tsz, 500, 0, txt_r, txt_g, txt_b, 0.96f * meta_a);
+            g_tb_surf.text(artist, text_x, y0 + line1_h - 2.0f, cur_tw, line2_h, asz, 400, 0, txt_r, txt_g, txt_b, sec_a * meta_a);
+        } else {
+            g_tb_surf.text(title, text_x, y_shift, cur_tw, (float)tb_h, tsz, 500, 0, txt_r, txt_g, txt_b, 0.96f * meta_a);
         }
+    }
+
+    // Customizable Transport Buttons + Progress Bar + Elapsed/Total Time
+    float prog_ratio = g_tb_drag_seek ? g_tb_drag_ratio : (snap.dur_ms > 0 ? std::clamp((float)cur_ms / (float)snap.dur_ms, 0.0f, 1.0f) : 0.0f);
+    int64_t disp_ms = g_tb_drag_seek ? (int64_t)(g_tb_drag_ratio * snap.dur_ms) : cur_ms;
+    bool liked = snap.available && is_track_liked(snap.title, snap.artist);
+    float icon_sz = (float)std::clamp(sc.media_tb_icon_size, 8, 20);
+    float bar_h_cfg = (float)std::clamp(sc.media_tb_progress_h, 1, 10);
+
+    auto draw_buttons = [&](float bx0, float cy, float btn_h) {
+        float bx = bx0;
+        for (int bid : dm.btns) {
+            bool hov = (g_tb_hover_id == bid);
+            RECT hrc = { (LONG)floorf(bx), (LONG)floorf(cy - btn_h * 0.5f), (LONG)ceilf(bx + dm.btn_w), (LONG)ceilf(cy + btn_h * 0.5f) };
+            g_tb_hits.push_back({ bid, hrc });
+            if (hov) {
+                g_tb_surf.fill_round(bx, cy - btn_h * 0.5f, dm.btn_w, btn_h, 5.0f, fg, fg, fg, tb_dark ? 0.14f : 0.09f);
+            } else if (bid == 3 && sc.media_tb_icon_style == "fluent") {
+                g_tb_surf.fill_round(bx, cy - btn_h * 0.5f, dm.btn_w, btn_h, 5.0f, fg, fg, fg, tb_dark ? 0.07f : 0.045f);
+            }
+            float cx = bx + dm.btn_w * 0.5f;
+            float r = ic_r, g = ic_g, b = ic_b, a = hov ? 1.0f : 0.88f;
+            float z = icon_sz;
+            if (bid == 1) {
+                bool on = snap.shuffle_active;
+                if (on) { r = act_r; g = act_g; b = act_b; a = 1.0f; } else a = hov ? 0.94f : 0.68f;
+                if (on) g_tb_surf.fill_circle(cx, cy + btn_h * 0.5f - 1.8f, 1.3f, act_r, act_g, act_b, 1.0f);
+            } else if (bid == 2) {
+                a = snap.can_prev ? (hov ? 1.0f : 0.90f) : 0.34f;
+            } else if (bid == 3) {
+                z = (icon_sz + 0.8f) * std::max(0.70f, g_tb_play_pulse.value);
+                a = 1.0f;
+            } else if (bid == 4) {
+                a = snap.can_next ? (hov ? 1.0f : 0.90f) : 0.34f;
+            } else if (bid == 5) {
+                bool on = snap.repeat_mode > 0;
+                if (on) { r = act_r; g = act_g; b = act_b; a = 1.0f; } else a = hov ? 0.94f : 0.68f;
+                if (on) g_tb_surf.fill_circle(cx, cy + btn_h * 0.5f - 1.8f, 1.3f, act_r, act_g, act_b, 1.0f);
+            } else if (bid == 6) {
+                z = icon_sz * std::max(0.70f, g_tb_like_pulse.value);
+                if (liked) {
+                    if (sc.media_tb_active_color_mode != "global" || !sc.media_tb_active_color_hex.empty()) { r = act_r; g = act_g; b = act_b; }
+                    else { r = 0.96f; g = 0.28f; b = 0.42f; }
+                    a = 1.0f;
+                } else a = hov ? 0.94f : 0.68f;
+            }
+            g_tb_surf.draw_media_icon(bid, sc.media_tb_icon_style, cx, cy, z, r, g, b, a,
+                                      snap.playing, snap.repeat_mode, liked, act_r, act_g, act_b, tb_dark);
+            bx += dm.btn_w + dm.btn_gap;
+        }
+    };
+
+    auto draw_progress_row = [&](float px0, float cy, float pw) {
+        bool show_p = sc.media_tb_show_progress;
+        bool show_t = sc.media_tb_show_time;
+        bool sh = (g_tb_hover_id == 10) || g_tb_drag_seek;
+        float th = sh ? std::min(10.0f, bar_h_cfg + 1.0f) : bar_h_cfg;
+        float rad = th * 0.5f;
+        if (show_p && show_t) {
+            std::wstring s_el = snap.dur_ms > 0 ? fmt_time(disp_ms) : L"0:00";
+            std::wstring s_to = snap.dur_ms > 0 ? fmt_time(snap.dur_ms) : L"--:--";
+            g_tb_surf.text_tabular(s_el, px0, cy - time_sz * 0.7f, dm.time_col_w, time_sz * 1.4f, time_sz, 500, 2, txt_r, txt_g, txt_b, 0.86f);
+            float sx = px0 + dm.time_col_w + 5.0f;
+            float sw = std::max(36.0f, pw - (dm.time_col_w * 2.0f + 10.0f));
+            g_tb_surf.fill_round(sx, cy - th * 0.5f, sw, th, rad, pbg_r, pbg_g, pbg_b, pbg_a);
+            g_tb_surf.fill_round(sx, cy - th * 0.5f, sw * prog_ratio, th, rad, pfg_r, pfg_g, pfg_b, 0.98f);
+            if (snap.dur_ms > 0 && (sh || (sc.media_tb_progress_thumb && prog_ratio > 0.0f))) {
+                g_tb_surf.fill_circle(sx + sw * prog_ratio, cy, sh ? std::max(4.5f, th * 0.85f) : std::max(3.0f, th * 0.7f), pfg_r, pfg_g, pfg_b, 1.0f);
+            }
+            g_tb_surf.text_tabular(s_to, sx + sw + 5.0f, cy - time_sz * 0.7f, dm.time_col_w, time_sz * 1.4f, time_sz, 500, 0, txt_r, txt_g, txt_b, 0.78f);
+            g_tb_seek_rc = { (LONG)floorf(sx), (LONG)floorf(cy - 8.0f), (LONG)ceilf(sx + sw), (LONG)ceilf(cy + 8.0f) };
+            g_tb_has_seek = true;
+            g_tb_hits.push_back({ 10, g_tb_seek_rc });
+        } else if (show_p) {
+            g_tb_surf.fill_round(px0, cy - th * 0.5f, pw, th, rad, pbg_r, pbg_g, pbg_b, pbg_a);
+            g_tb_surf.fill_round(px0, cy - th * 0.5f, pw * prog_ratio, th, rad, pfg_r, pfg_g, pfg_b, 0.98f);
+            if (snap.dur_ms > 0 && (sh || (sc.media_tb_progress_thumb && prog_ratio > 0.0f))) {
+                g_tb_surf.fill_circle(px0 + pw * prog_ratio, cy, sh ? std::max(4.5f, th * 0.85f) : std::max(3.0f, th * 0.7f), pfg_r, pfg_g, pfg_b, 1.0f);
+            }
+            g_tb_seek_rc = { (LONG)floorf(px0), (LONG)floorf(cy - 8.0f), (LONG)ceilf(px0 + pw), (LONG)ceilf(cy + 8.0f) };
+            g_tb_has_seek = true;
+            g_tb_hits.push_back({ 10, g_tb_seek_rc });
+        } else if (show_t) {
+            std::wstring lbl = (snap.dur_ms > 0) ? (fmt_time(disp_ms) + L" / " + fmt_time(snap.dur_ms)) : L"0:00 / --:--";
+            g_tb_surf.text_tabular(lbl, px0, cy - time_sz * 0.7f, pw, time_sz * 1.4f, time_sz, 500, 1, txt_r, txt_g, txt_b, 0.84f);
+        }
+    };
+
+    if (dm.has_deck) {
+        if (dm.edge_bar) {
+            float cy = (float)tb_h * 0.5f + (sc.media_tb_show_progress ? (dm.top_bar ? 1.5f : -1.5f) : 0.0f);
+            float x = deck_x;
+            if (!dm.btns.empty()) {
+                draw_buttons(x, cy, std::min(24.0f, (float)tb_h - 8.0f));
+                x += dm.btns_w + 8.0f;
+            }
+            if (sc.media_tb_show_time) {
+                std::wstring lbl = (snap.dur_ms > 0) ? (fmt_time(disp_ms) + L" / " + fmt_time(snap.dur_ms)) : L"0:00 / --:--";
+                g_tb_surf.text_tabular(lbl, x, cy - time_sz * 0.7f, dm.prog_w, time_sz * 1.4f, time_sz, 500, 1, txt_r, txt_g, txt_b, 0.80f);
+            }
+        } else if (dm.stacked) {
+            bool has_b = !dm.btns.empty();
+            bool has_p = (dm.prog_w > 0.0f);
+            if (has_b && has_p) {
+                float top_y = (float)tb_h * 0.30f;
+                float bot_y = (float)tb_h * 0.75f;
+                float bx0 = floorf(deck_x + (dm.deck_w - dm.btns_w) * 0.5f);
+                float px0 = floorf(deck_x + (dm.deck_w - dm.prog_w) * 0.5f);
+                if (dm.stacked_inv) {
+                    draw_progress_row(px0, top_y, dm.prog_w);
+                    draw_buttons(bx0, bot_y, std::max(16.0f, (float)tb_h * 0.44f));
+                } else {
+                    draw_buttons(bx0, top_y, std::max(16.0f, (float)tb_h * 0.44f));
+                    draw_progress_row(px0, bot_y, dm.prog_w);
+                }
+            } else if (has_b) {
+                float bx0 = floorf(deck_x + (dm.deck_w - dm.btns_w) * 0.5f);
+                draw_buttons(bx0, (float)tb_h * 0.5f, std::min(28.0f, (float)tb_h - 6.0f));
+            } else if (has_p) {
+                float px0 = floorf(deck_x + (dm.deck_w - dm.prog_w) * 0.5f);
+                draw_progress_row(px0, (float)tb_h * 0.5f, dm.prog_w);
+            }
+        } else {
+            float x = deck_x;
+            if (!dm.btns.empty()) {
+                draw_buttons(x, (float)tb_h * 0.5f, std::min(26.0f, (float)tb_h - 6.0f));
+                x += dm.btns_w + 10.0f;
+            }
+            if (dm.prog_w > 0.0f) {
+                draw_progress_row(x, (float)tb_h * 0.5f, dm.prog_w);
+            }
+        }
+    }
+
+    // Top-edge or Bottom-edge progress bar spanning the active pill cluster
+    if (dm.edge_bar && sc.media_tb_show_progress) {
+        float bx0 = cluster_left;
+        float bw = std::max(36.0f, (float)tb_w - pad_x - bx0);
+        bool sh = (g_tb_hover_id == 10) || g_tb_drag_seek;
+        float bh = sh ? std::min(10.0f, bar_h_cfg + 1.0f) : bar_h_cfg;
+        float by = dm.top_bar ? 1.5f : ((float)tb_h - bh - 1.5f);
+        g_tb_surf.fill_round(bx0, by, bw, bh, bh * 0.5f, pbg_r, pbg_g, pbg_b, pbg_a);
+        g_tb_surf.fill_round(bx0, by, bw * prog_ratio, bh, bh * 0.5f, pfg_r, pfg_g, pfg_b, 0.98f);
+        g_tb_seek_rc = { (LONG)floorf(bx0), dm.top_bar ? 0 : (LONG)floorf(by - 6.0f), (LONG)ceilf(bx0 + bw), dm.top_bar ? (LONG)ceilf(by + bh + 6.0f) : tb_h };
+        g_tb_has_seek = true;
+        g_tb_hits.push_back({ 10, g_tb_seek_rc });
+    }
+
+    // 8-style WASAPI FFT Visualizer (Mirror | Monstercat | Wave | Dots | Blocks LED | Spine | Ring | Spectrum)
+    if (wave_left || wave_right) {
+        g_tb_surf.draw_visualizer(sc.media_wave_style, g_vis, g_vis_peak, VIS_BARS, sc.media_wave_bands,
+            vx0, 2.0f, wave_w, (float)tb_h - 4.0f,
+            (float)sc.media_wave_bar_w, sc.media_wave_peaks, wav_r, wav_g, wav_b, active ? 0.94f : 0.36f);
     }
     g_tb_surf.end();
 }
@@ -1313,12 +1824,16 @@ static void render_popup() {
     g_surf.step_art_fade(0.016f);
     if (g_surf.has_dom) ui::save_shared_accent(g_surf.dom_r, g_surf.dom_g, g_surf.dom_b);
 
-    // Album-art dominant color (forced readable on dark cover-bleed scrim!)
+    // Album-art dominant color or theme accent color
+    const auto &sc = cfg::get();
     float ac_r = g_theme.ar, ac_g = g_theme.ag, ac_b = g_theme.ab;
-    g_surf.art_accent(true, g_theme.ar, g_theme.ag, g_theme.ab, ac_r, ac_g, ac_b);
+    if (sc.accent_mode == "album-shared") {
+        g_surf.art_accent(true, g_theme.ar, g_theme.ag, g_theme.ab, ac_r, ac_g, ac_b);
+    } else {
+        ui::ensure_accent_contrast(sc.media_popup_style == "cover-bleed" ? true : g_theme.dark, ac_r, ac_g, ac_b);
+    }
 
     // Configurable popup style (default: cover-bleed!)
-    const auto &sc = cfg::get();
     float r_card = ui::card_radius();
     float fg = 1.0f;
     if (sc.media_popup_style == "compact-strip") {
@@ -1458,7 +1973,7 @@ static int hit_ctrl(int x, int y) {
     return 0;
 }
 static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
-    if (code >= 0) {
+    if (code >= 0 && cfg::get().mod_media_enabled) {
         auto *kb = (KBDLLHOOKSTRUCT *)lp;
         if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
             if (kb->vkCode == 'M' && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000))
@@ -1472,29 +1987,102 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == cfg::changed_msg()) {
+        const auto &sc = cfg::get(true);
         g_theme.refresh();
-        ui::apply_window_style(g_hwnd, cfg::get().media_popup_style == "cover-bleed" ? true : g_theme.dark, MED_W, g_last_win_h > 0 ? g_last_win_h : MED_H);
-        g_last_tb_w = 0; // trigger taskbar layout recalculation
+        ui::apply_window_style(g_hwnd, sc.media_popup_style == "cover-bleed" ? true : g_theme.dark, MED_W, g_last_win_h > 0 ? g_last_win_h : MED_H);
+        g_last_tb_w = 0; g_last_tb_h = 0;
+        if (!sc.mod_media_enabled) {
+            if (g_tb_shown) { ShowWindow(g_tb_hwnd, SW_HIDE); g_tb_shown = false; }
+            if (g_visible) { g_visible = g_closing = false; g_last_win_y = -99999; g_last_win_h = -1; g_last_alpha = -1; ShowWindow(g_hwnd, SW_HIDE); g_surf.close_rt(); }
+            g_vis_paused.store(true);
+        } else {
+            g_vis_paused.store(false);
+            SetTimer(g_hwnd, 1, g_frame_ms, nullptr);
+        }
         return 0;
     }
     if (hwnd == g_tb_hwnd) {
         if (msg == WM_ERASEBKGND) return 1;
         if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-        if (msg == WM_LBUTTONDOWN) { toggle_popup(false); return 0; }
+        if (msg == WM_MOUSEMOVE) {
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            if (g_tb_drag_seek && g_tb_has_seek) {
+                float w = std::max(1.0f, (float)(g_tb_seek_rc.right - g_tb_seek_rc.left));
+                g_tb_drag_ratio = std::clamp((float)(x - g_tb_seek_rc.left) / w, 0.0f, 1.0f);
+                return 0;
+            }
+            int hid = 0;
+            POINT pt{ x, y };
+            for (const auto &h : g_tb_hits) {
+                if (PtInRect(&h.rc, pt)) { hid = h.id; break; }
+            }
+            g_tb_hover_id = hid;
+            return 0;
+        }
+        if (msg == WM_LBUTTONDOWN) {
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            POINT pt{ x, y };
+            auto snap = get_snap();
+            for (const auto &h : g_tb_hits) {
+                if (!PtInRect(&h.rc, pt)) continue;
+                if (h.id == 10 && g_tb_has_seek && snap.dur_ms > 0) {
+                    g_tb_drag_seek = true;
+                    SetCapture(hwnd);
+                    float w = std::max(1.0f, (float)(g_tb_seek_rc.right - g_tb_seek_rc.left));
+                    g_tb_drag_ratio = std::clamp((float)(x - g_tb_seek_rc.left) / w, 0.0f, 1.0f);
+                    return 0;
+                }
+                if (h.id == 1) { g_pending_cmd.store(6); wake_gsmtc(); return 0; }
+                if (h.id == 2 && snap.can_prev) { g_pending_cmd.store(1); wake_gsmtc(); return 0; }
+                if (h.id == 3) { g_tb_play_pulse.snap(0.76f); g_tb_play_pulse.target = 1.0f; g_pending_cmd.store(2); wake_gsmtc(); return 0; }
+                if (h.id == 4 && snap.can_next) { g_pending_cmd.store(3); wake_gsmtc(); return 0; }
+                if (h.id == 5) { g_pending_cmd.store(7); wake_gsmtc(); return 0; }
+                if (h.id == 6 && snap.available) {
+                    toggle_track_liked(snap.title, snap.artist);
+                    g_tb_like_pulse.snap(0.70f); g_tb_like_pulse.target = 1.0f;
+                    return 0;
+                }
+                return 0;
+            }
+            toggle_popup(false);
+            return 0;
+        }
+        if (msg == WM_LBUTTONUP) {
+            if (g_tb_drag_seek) {
+                g_tb_drag_seek = false;
+                ReleaseCapture();
+                auto snap = get_snap();
+                if (snap.dur_ms > 0) {
+                    g_pending_seek_ms.store((int64_t)(g_tb_drag_ratio * snap.dur_ms));
+                    g_pending_cmd.store(4);
+                    wake_gsmtc();
+                }
+            }
+            return 0;
+        }
+        if (msg == WM_CAPTURECHANGED) { g_tb_drag_seek = false; return 0; }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_USER + 42:
+        if (!cfg::get().mod_media_enabled) return 0;
         if (cfg::get().media_hide_fullscreen && ui::is_fullscreen_on(FindWindowW(L"Shell_TrayWnd", nullptr))) return 0;
         toggle_popup(false);
         return 0;
     case WM_USER + 43:
+        if (!cfg::get().mod_media_enabled) return 0;
         if (cfg::get().media_hide_fullscreen && ui::is_fullscreen_on(FindWindowW(L"Shell_TrayWnd", nullptr))) return 0;
         toggle_popup(true);
         return 0;
     case WM_TIMER: {
+        if (!cfg::get().mod_media_enabled) {
+            if (g_tb_shown) { ShowWindow(g_tb_hwnd, SW_HIDE); g_tb_shown = false; }
+            if (g_visible) { g_visible = g_closing = false; ShowWindow(hwnd, SW_HIDE); g_surf.close_rt(); }
+            g_vis_paused.store(true);
+            return 0;
+        }
         double now_s = ui::now_sec();
         float dt = (float)(now_s - g_last_t); g_last_t = now_s;
         ULONGLONG now = GetTickCount64();
@@ -1607,8 +2195,8 @@ int run_media_module(HINSTANCE hi) {
     ui::round_corners(g_tb_hwnd, false);
     ui::extend_glass(g_tb_hwnd);
     ui::apply_acrylic(g_tb_hwnd, g_theme.dark, 0);
-    g_tb_surf.open(&g_eng, g_tb_hwnd, g_tb_w, TB_H);
-    layout_taskbar(g_tb_w);
+    g_tb_surf.open(&g_eng, g_tb_hwnd, g_tb_w, g_tb_h);
+    if (cfg::get().mod_media_enabled) layout_taskbar(g_tb_w, std::clamp(cfg::get().media_tb_height, 28, 46));
 
     g_gsmtc_wake = CreateEventW(nullptr, FALSE, TRUE, nullptr);
     g_lyr_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);

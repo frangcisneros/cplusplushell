@@ -783,7 +783,7 @@ static void tap_noop() {
     SendInput(2, inp, sizeof(INPUT));
 }
 static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
-    if (code >= 0) {
+    if (code >= 0 && cfg::get().mod_spotlight_enabled) {
         auto *kb = (KBDLLHOOKSTRUCT *)lp;
         if (!(kb->flags & LLKHF_INJECTED)) {
             bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
@@ -804,14 +804,19 @@ static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == cfg::changed_msg()) {
+        const auto &sc = cfg::get(true);
         g_theme.refresh();
         ui::apply_window_style(g_hwnd, g_theme.dark, SPOT_W, g_last_win_h > 0 ? g_last_win_h : SPOT_INPUT_H);
+        if (!sc.mod_spotlight_enabled) {
+            if (g_visible) { g_visible = g_closing = false; ShowWindow(g_hwnd, SW_HIDE); }
+            return 0;
+        }
         if (g_visible) render_frame();
         return 0;
     }
     switch (msg) {
     case WM_ERASEBKGND: return 1;
-    case WM_USER + 42: toggle_open(); return 0;
+    case WM_USER + 42: if (cfg::get().mod_spotlight_enabled) toggle_open(); return 0;
     case WM_USER + 43:
         if (g_visible && !g_closing && (uint64_t)wp == g_ev_req_gen.load()) {
             refresh_results(true);
