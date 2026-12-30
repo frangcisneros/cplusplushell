@@ -67,7 +67,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "PlasmaCuotasIa"; Flags: deletevalue
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Ejecutar {#MyAppName} ahora"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Ejecutar {#MyAppName} ahora"; Flags: nowait postinstall
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--settings"; Description: "Abrir Tienda de Temas y Ajustes"; Flags: nowait postinstall skipifsilent unchecked
 
 [Code]

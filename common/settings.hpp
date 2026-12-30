@@ -18,6 +18,7 @@ struct Settings {
     bool mod_volume_enabled = true;
     bool mod_spotlight_enabled = true;
     bool mod_cuotas_enabled = true;
+    bool auto_check_updates = true; // Check GitHub Releases (read-only, 0 telemetry)
 
     // General / Appearance
     std::string active_theme = "plasma-classic"; // built-in, community, user theme id, or "custom"
@@ -346,6 +347,7 @@ inline void parse_json(const std::string &text, Settings &cfg) {
         else if (key == "mod_volume_enabled") cfg.mod_volume_enabled = as_bool(cfg.mod_volume_enabled);
         else if (key == "mod_spotlight_enabled") cfg.mod_spotlight_enabled = as_bool(cfg.mod_spotlight_enabled);
         else if (key == "mod_cuotas_enabled") cfg.mod_cuotas_enabled = as_bool(cfg.mod_cuotas_enabled);
+        else if (key == "auto_check_updates") cfg.auto_check_updates = as_bool(cfg.auto_check_updates);
         else if (key == "active_theme" && is_str) cfg.active_theme = sv;
         else if (key == "material" && is_str) cfg.material = sv;
         else if (key == "opacity") cfg.opacity = as_flt(cfg.opacity);
@@ -476,6 +478,7 @@ inline std::string serialize_json(const Settings &c) {
     add_b("mod_volume_enabled", c.mod_volume_enabled);
     add_b("mod_spotlight_enabled", c.mod_spotlight_enabled);
     add_b("mod_cuotas_enabled", c.mod_cuotas_enabled);
+    add_b("auto_check_updates", c.auto_check_updates);
     add_s("active_theme", c.active_theme);
     add_s("material", c.material);
     add_f("opacity", flt);

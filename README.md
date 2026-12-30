@@ -87,6 +87,7 @@ Cada módulo corre en su propio hilo de UI dentro de **`cplusplushell.exe`** con
 Descargá el último **`cplusplushell-Setup-vX.Y.Z.exe`** desde [**GitHub Releases**](https://github.com/frangcisneros/cplusplushell/releases/latest):
 - Instalación por usuario en `%LOCALAPPDATA%\Programs\cplusplushell` (sin pedir permisos de administrador).
 - Registro opcional de inicio automático con Windows, accesos directos en Menú Inicio y desinstalador limpio en *Aplicaciones instaladas*.
+- **Actualizaciones automáticas integradas (0% telemetría)**: la app avisa con una notificación nativa de Windows cuando sale una nueva versión y permite actualizar en **1 clic desde Settings** (descarga automática, verificación criptográfica `SHA-256` contra `SHA256SUMS.txt` y reinicio automático conservando todos tus temas y ajustes).
 - Cada push a `main` compila, auto-taguea la versión (`vX.Y.Z` según Conventional Commits) y publica el `.exe` y `.zip` portable automáticamente vía GitHub Actions.
 
 ### Opción 2 — Compilar desde el código fuente

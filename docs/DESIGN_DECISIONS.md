@@ -108,6 +108,10 @@ Este documento preserva **todas las decisiones de diseño e invariantes** pedida
   - Banner grande al tope de `Media Pill`, `Volumen & OSD`, `Spotlight` y `Cuotas IA` para habilitar/deshabilitar el módulo entero en vivo. Al desactivarlo: se grisea y bloquea todo el contenido debajo, aparece badge `OFF` en la barra lateral y Windows recupera inmediatamente su comportamiento nativo (volumen/OSD original, tecla `Win` → Menú Inicio, bandeja sin íconos de Cuotas IA, sin Media Pill ni FFT).
 - **Bugs e Ideas (100% privado)**:
   - **Cero telemetría, cero rastreo y cero datos personales** (ni rutas, ni nombre de usuario, ni envío en segundo plano). Solo abre plantillas oficiales de GitHub Issues en el navegador + botones locales de captura al portapapeles (*Capturar solo Media Pill* o *Recorte libre `Win+Shift+S`*) para pegar con `Ctrl+V`, y línea técnica opcional no personal visible antes de copiar.
+- **Actualizador automático in-app (`common/updater.hpp`)**:
+  - Chequeo silencioso solo lectura contra `releases/latest` de GitHub (12 s al iniciar + cada 6 h en el supervisor, y al abrir Settings con caché de 10 min; desactivable con `auto_check_updates`).
+  - Cuando hay versión nueva: notificación nativa de Windows (`Shell_NotifyIconW` temporal que se limpia sola al cerrar/vencer) que al hacer clic abre Settings en el banner de actualización.
+  - En Settings: banner superior global con progreso en vivo (`0..100%`), descarga a `%TEMP%`, **verificación criptográfica SHA-256 vía Windows CNG (`bcrypt.lib`)** contra `SHA256SUMS.txt` del Release, e instalación `/SILENT` con relanzamiento automático (`installer/cplusplushell.iss` sin `skipifsilent` en el `[Run]` principal).
 
 ---
 

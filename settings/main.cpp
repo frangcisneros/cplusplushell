@@ -1,6 +1,7 @@
 #include "../common/d2d.hpp"
 #include "../common/modules.hpp"
 #include "../common/themes.hpp"
+#include "../common/updater.hpp"
 #include <cwctype>
 #include <functional>
 #include <thread>
@@ -21,12 +22,17 @@ static constexpr int SIDEBAR_W = 224;
 static constexpr int TOPBAR_H = 62;
 static constexpr int PAD_X = 28;
 static constexpr UINT WM_THEMES_FETCHED = WM_USER + 91;
+static constexpr UINT WM_UPD_CHECK_DONE = WM_USER + 92;
+static constexpr UINT WM_UPD_PROGRESS = WM_USER + 93;
+static constexpr UINT WM_UPD_INSTALL_DONE = WM_USER + 94;
 static constexpr const wchar_t *kRepoIssuesUrl = L"https://github.com/frangcisneros/cplusplushell/issues/new";
 
 static int g_win_w = DEFAULT_WIN_W;
 static int g_win_h = DEFAULT_WIN_H;
 static bool g_is_max = false;
 static int g_preview_tb_mode = 0; // 0=Auto, 1=Oscura, 2=Clara
+static bool g_upd_manual_req = false;
+static std::wstring g_upd_install_err;
 
 // ---------- Iconic Cumbia Sample Songs for Theme & Studio Previews ----------
 struct SampleSong {
@@ -287,6 +293,57 @@ static void start_community_sync() {
         { std::lock_guard<std::mutex> lk(g_comm_mtx); g_comm_pending = std::move(fetched); }
         g_comm_ok.store(ok); g_comm_fetching.store(false);
         if (g_hwnd) PostMessageW(g_hwnd, WM_THEMES_FETCHED, 0, 0);
+    }).detach();
+}
+
+static void start_update_check(bool manual) {
+    auto &st = updater::state();
+    if (st.checking.exchange(true)) {
+        if (manual) show_toast(L"Buscando actualizaciones\u2026");
+        return;
+    }
+    g_upd_manual_req = manual;
+    if (manual) show_toast(L"Buscando actualizaciones en GitHub\u2026");
+    HWND target = g_hwnd;
+    std::thread([target]() {
+        auto info = updater::check_latest_sync();
+        updater::update_cached(info);
+        updater::state().checking.store(false);
+        if (target && IsWindow(target)) PostMessageW(target, WM_UPD_CHECK_DONE, 0, 0);
+    }).detach();
+}
+
+static void start_update_install() {
+    auto &st = updater::state();
+    auto info = updater::get_cached();
+    if (!info.has_update) return;
+    if (st.installing.exchange(true)) return;
+    st.progress_pct.store(2);
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.status_text = L"Preparando descarga\u2026";
+    }
+    HWND target = g_hwnd;
+    std::thread([target, info]() {
+        std::wstring err;
+        bool ok = updater::download_and_install_sync(info, [target](int pct, const std::wstring &txt) {
+            auto &s = updater::state();
+            s.progress_pct.store(pct);
+            {
+                std::lock_guard<std::mutex> lk(s.mtx);
+                s.status_text = txt;
+            }
+            if (target && IsWindow(target)) PostMessageW(target, WM_UPD_PROGRESS, 0, 0);
+        }, err);
+        if (!ok) {
+            auto &s = updater::state();
+            s.installing.store(false);
+            {
+                std::lock_guard<std::mutex> lk(s.mtx);
+                g_upd_install_err = err;
+            }
+        }
+        if (target && IsWindow(target)) PostMessageW(target, WM_UPD_INSTALL_DONE, ok ? 1 : 0, 0);
     }).detach();
 }
 
@@ -717,6 +774,8 @@ static void init_items() {
     };
 
     // Sec 1: Apariencia global
+    add_b(1, L"Buscar actualizaciones autom\u00e1ticamente", L"Avisa cuando sale una nueva versi\u00f3n en GitHub Releases y permite actualizar en 1 clic (0% telemetr\u00eda)", L"updates actualizar version github",
+        &cfg::Settings::auto_check_updates);
     add_s(1, L"Material de superficie", L"Superficie s\u00f3lida n\u00edtida o acr\u00edlico transl\u00facido", L"material obsidian glass acrylic",
         &cfg::Settings::material, { {"obsidian-flat", L"Obsidian"}, {"smooth-glass", L"Glass"}, {"liquid-glass", L"Liquid"}, {"acrylic-frost", L"Frost"} }, true);
     add_f(1, L"Opacidad de cristal", L"Solo aplica en modos Glass / Liquid / Frost", L"opacity opacidad transparencia",
@@ -811,7 +870,10 @@ static void rebuild_layout() {
     bool searching = !ql.empty();
 
     float view_h = (float)(g_win_h - TOPBAR_H - 2);
-    float hdr_off = searching ? 8.0f : 62.0f;
+    auto upd_info = updater::get_cached();
+    bool show_upd_banner = upd_info.has_update || updater::state().installing.load();
+    float upd_off = show_upd_banner ? 82.0f : 0.0f;
+    float hdr_off = (searching ? 8.0f : 62.0f) + upd_off;
     int tcols = theme_grid_cols();
 
     if (!searching && g_sec == 0) {
@@ -927,17 +989,40 @@ static void render() {
         }
     }
 
-    // Sidebar footer
-    float fb_y = (float)H - 88.0f;
+    // Sidebar footer (Actualizar + Restaurar + JSON)
+    auto upd_now = updater::get_cached();
+    bool upd_checking = updater::state().checking.load();
+    bool upd_installing = updater::state().installing.load();
+    float fb_y = (float)H - 126.0f;
     g_surf.line(16.0f, fb_y - 12.0f, SIDEBAR_W - 16.0f, fb_y - 12.0f, 1.0f, fg, fg, fg, dark ? 0.10f : 0.10f);
+    {
+        bool hov = (g_hover_btn == 6);
+        bool has_u = upd_now.has_update || upd_installing;
+        float ur = 0.22f, ug = 0.74f, ub = 0.97f;
+        if (has_u) {
+            g_surf.fill_round(14.0f, fb_y, SIDEBAR_W - 28.0f, 32.0f, 7.0f, ur, ug, ub, hov ? 0.34f : 0.22f);
+            g_surf.stroke_round(14.5f, fb_y + 0.5f, SIDEBAR_W - 29.0f, 31.0f, 7.0f, 1.3f, ur, ug, ub, 0.75f);
+        } else {
+            g_surf.fill_round(14.0f, fb_y, SIDEBAR_W - 28.0f, 32.0f, 7.0f, fg, fg, fg, hov ? (dark ? 0.13f : 0.09f) : (dark ? 0.06f : 0.045f));
+            g_surf.stroke_round(14.5f, fb_y + 0.5f, SIDEBAR_W - 29.0f, 31.0f, 7.0f, 1.0f, fg, fg, fg, dark ? 0.09f : 0.08f);
+        }
+        std::wstring ulbl;
+        if (upd_installing) ulbl = L"Actualizando\u2026";
+        else if (upd_checking) ulbl = L"Buscando\u2026";
+        else if (upd_now.has_update) ulbl = L"\u2191 Actualizar a " + updater::w_from_u8(upd_now.latest_tag);
+        else if (upd_now.checked && upd_now.ok) ulbl = L"Al d\u00eda \u00b7 Buscar";
+        else ulbl = L"Buscar actualizaciones";
+        g_surf.text(ulbl, 14.0f, fb_y, SIDEBAR_W - 28.0f, 32.0f, 11.4f, has_u ? 700 : 600, 1,
+            has_u ? ur : fg, has_u ? ug : fg, has_u ? ub : fg, has_u ? 0.99f : (hov ? 0.98f : 0.80f));
+    }
     auto draw_side_btn = [&](float by, const wchar_t *lbl, int id) {
         bool hov = (g_hover_btn == id);
         g_surf.fill_round(14.0f, by, SIDEBAR_W - 28.0f, 32.0f, 7.0f, fg, fg, fg, hov ? (dark ? 0.13f : 0.09f) : (dark ? 0.06f : 0.045f));
         g_surf.stroke_round(14.5f, by + 0.5f, SIDEBAR_W - 29.0f, 31.0f, 7.0f, 1.0f, fg, fg, fg, dark ? 0.09f : 0.08f);
         g_surf.text(lbl, 14.0f, by, SIDEBAR_W - 28.0f, 32.0f, 11.5f, 600, 1, fg, fg, fg, hov ? 0.98f : 0.80f);
     };
-    draw_side_btn(fb_y, L"Restaurar defaults", 3);
-    draw_side_btn(fb_y + 38.0f, L"Abrir settings.json", 4);
+    draw_side_btn(fb_y + 38.0f, L"Restaurar defaults", 3);
+    draw_side_btn(fb_y + 76.0f, L"Abrir settings.json", 4);
 
     // Top bar
     g_surf.line((float)SIDEBAR_W, (float)TOPBAR_H, (float)W, (float)TOPBAR_H, 1.0f, fg, fg, fg, dark ? 0.10f : 0.10f);
@@ -991,19 +1076,70 @@ static void render() {
 
     float sc_off = g_scroll_vis.value;
     bool searching = !g_search.empty();
-    if (!searching) {
-        float hy = vy0 + 16.0f - sc_off;
-        g_surf.text_display(kSections[g_sec].name, cx0, hy, cw, 28.0f, 22.0f, 700, 0, fg, fg, fg, 0.99f);
-        g_surf.text(kSections[g_sec].sub, cx0, hy + 29.0f, cw, 18.0f, 12.2f, 400, 0, fg, fg, fg, sa);
-    }
-    float base_y = vy0 + (searching ? 8.0f : 62.0f) - sc_off;
-    bool mod_enabled = searching ? true : is_section_enabled(g_sec);
-    float dim_a = mod_enabled ? 1.0f : 0.34f;
+    bool show_upd_banner = upd_now.has_update || upd_installing;
+    float upd_off = show_upd_banner ? 82.0f : 0.0f;
 
     auto add_hit = [&](float x, float y, float w, float h, std::function<void()> fn, int drag = -1) {
         if (y + h < vy0 || y > H) return;
         g_hits.push_back({ { (LONG)floorf(x), (LONG)floorf(y), (LONG)ceilf(x + w), (LONG)ceilf(y + h) }, std::move(fn), drag, 0 });
     };
+
+    // Global In-App Auto-Update Banner (visible from any section when an update is available!)
+    if (show_upd_banner) {
+        float uy = vy0 + 14.0f - sc_off;
+        float ur = 0.22f, ug = 0.74f, ub = 0.97f;
+        g_surf.fill_round(cx0, uy, cw, 68.0f, 10.0f, ur, ug, ub, dark ? 0.14f : 0.10f);
+        g_surf.stroke_round(cx0 + 0.5f, uy + 0.5f, cw - 1.0f, 67.0f, 10.0f, 1.4f, ur, ug, ub, 0.58f);
+        g_surf.fill_round(cx0 + 14.0f, uy + 18.0f, 32.0f, 32.0f, 8.0f, ur, ug, ub, 0.24f);
+        g_surf.glyph(0xE896, cx0 + 30.0f, uy + 34.0f, 15.0f, ur, ug, ub, 1.0f);
+
+        if (upd_installing) {
+            int pct = updater::state().progress_pct.load();
+            std::wstring stxt;
+            { std::lock_guard<std::mutex> lk(updater::state().mtx); stxt = updater::state().status_text; }
+            if (stxt.empty()) stxt = L"Descargando actualizaci\u00f3n\u2026";
+            g_surf.text(stxt, cx0 + 58.0f, uy + 12.0f, cw - 140.0f, 20.0f, 13.5f, 700, 0, fg, fg, fg, 0.99f);
+            wchar_t pb[16]; swprintf_s(pb, L"%d%%", pct);
+            g_surf.text_tabular(pb, cx0 + cw - 70.0f, uy + 12.0f, 54.0f, 20.0f, 13.0f, 700, 2, ur, ug, ub, 1.0f);
+            float bar_x = cx0 + 58.0f, bar_w = cw - 76.0f, bar_y = uy + 40.0f;
+            g_surf.fill_round(bar_x, bar_y, bar_w, 8.0f, 4.0f, fg, fg, fg, dark ? 0.14f : 0.12f);
+            g_surf.fill_round(bar_x, bar_y, bar_w * (std::clamp(pct, 2, 100) / 100.0f), 8.0f, 4.0f, ur, ug, ub, 0.98f);
+        } else {
+            std::wstring utitle = L"Nueva versi\u00f3n disponible: " + updater::w_from_u8(upd_now.latest_tag) +
+                                  L"  (instalada: v" + themes::w_from_u8(CPH_VERSION) + L")";
+            std::wstring udesc = upd_now.notes_preview.empty()
+                ? L"Descarga autom\u00e1tica con verificaci\u00f3n SHA-256 \u00b7 conserva todos tus temas y ajustes"
+                : upd_now.notes_preview;
+            g_surf.text(utitle, cx0 + 58.0f, uy + 11.0f, cw - 320.0f, 22.0f, 14.0f, 700, 0, fg, fg, fg, 0.99f);
+            g_surf.text(udesc, cx0 + 58.0f, uy + 35.0f, cw - 320.0f, 18.0f, 11.2f, 400, 0, fg, fg, fg, 0.78f);
+
+            float btn_u_w = 142.0f, btn_g_w = 96.0f;
+            float btn_u_x = cx0 + cw - 16.0f - btn_u_w;
+            float btn_g_x = btn_u_x - btn_g_w - 8.0f;
+            g_surf.fill_round(btn_g_x, uy + 18.0f, btn_g_w, 32.0f, 7.0f, fg, fg, fg, dark ? 0.09f : 0.07f);
+            g_surf.stroke_round(btn_g_x + 0.5f, uy + 18.5f, btn_g_w - 1.0f, 31.0f, 7.0f, 1.0f, fg, fg, fg, 0.16f);
+            g_surf.text(L"Ver cambios", btn_g_x, uy + 18.0f, btn_g_w, 32.0f, 11.0f, 600, 1, fg, fg, fg, 0.92f);
+            std::wstring rel_url = upd_now.html_url.empty()
+                ? L"https://github.com/frangcisneros/cplusplushell/releases/latest"
+                : updater::w_from_u8(upd_now.html_url);
+            add_hit(btn_g_x, uy + 18.0f, btn_g_w, 32.0f, [rel_url]() {
+                ShellExecuteW(nullptr, L"open", rel_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            });
+
+            g_surf.fill_round(btn_u_x, uy + 18.0f, btn_u_w, 32.0f, 7.0f, ur, ug, ub, 0.96f);
+            g_surf.text(L"Actualizar ahora", btn_u_x, uy + 18.0f, btn_u_w, 32.0f, 11.5f, 700, 1, 0.05f, 0.06f, 0.08f, 0.99f);
+            add_hit(btn_u_x, uy + 18.0f, btn_u_w, 32.0f, []() { start_update_install(); });
+        }
+    }
+
+    if (!searching) {
+        float hy = vy0 + upd_off + 16.0f - sc_off;
+        g_surf.text_display(kSections[g_sec].name, cx0, hy, cw, 28.0f, 22.0f, 700, 0, fg, fg, fg, 0.99f);
+        g_surf.text(kSections[g_sec].sub, cx0, hy + 29.0f, cw, 18.0f, 12.2f, 400, 0, fg, fg, fg, sa);
+    }
+    float base_y = vy0 + upd_off + (searching ? 8.0f : 62.0f) - sc_off;
+    bool mod_enabled = searching ? true : is_section_enabled(g_sec);
+    float dim_a = mod_enabled ? 1.0f : 0.34f;
 
     // ==================== STUDIO v4 HIGH-CONTRAST COMPONENT PRIMITIVES ====================
     // Distinct colors per card domain so the eye separates sections IMMEDIATELY!
@@ -2060,6 +2196,34 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         render();
         return 0;
     }
+    if (msg == WM_UPD_CHECK_DONE) {
+        auto info = updater::get_cached();
+        rebuild_layout();
+        if (g_upd_manual_req) {
+            if (!info.ok) show_toast(info.error.empty() ? L"Sin conexi\u00f3n con GitHub" : info.error);
+            else if (info.has_update) show_toast(L"Actualizaci\u00f3n " + updater::w_from_u8(info.latest_tag) + L" lista");
+            else show_toast(L"Ya ten\u00e9s la \u00faltima versi\u00f3n (v" + themes::w_from_u8(CPH_VERSION) + L")");
+            g_upd_manual_req = false;
+        }
+        render();
+        return 0;
+    }
+    if (msg == WM_UPD_PROGRESS) {
+        render();
+        return 0;
+    }
+    if (msg == WM_UPD_INSTALL_DONE) {
+        if (wp == 0) {
+            std::wstring err;
+            { std::lock_guard<std::mutex> lk(updater::state().mtx); err = g_upd_install_err; }
+            show_toast(err.empty() ? L"No se pudo instalar la actualizaci\u00f3n" : err);
+        } else {
+            show_toast(L"Instalando nueva versi\u00f3n\u2026");
+        }
+        rebuild_layout();
+        render();
+        return 0;
+    }
     switch (msg) {
     case WM_NCCALCSIZE:
         if (wp == TRUE) {
@@ -2150,9 +2314,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 float sy = nav_top + i * 42.0f;
                 if (y >= sy && y <= sy + 38.0f) { ns = i; break; }
             }
-            float fb_y = (float)g_win_h - 88.0f;
-            if (y >= fb_y && y <= fb_y + 32.0f) nb = 3;
-            else if (y >= fb_y + 38.0f && y <= fb_y + 70.0f) nb = 4;
+            float fb_y = (float)g_win_h - 126.0f;
+            if (y >= fb_y && y <= fb_y + 32.0f) nb = 6;
+            else if (y >= fb_y + 38.0f && y <= fb_y + 70.0f) nb = 3;
+            else if (y >= fb_y + 76.0f && y <= fb_y + 108.0f) nb = 4;
         }
         if (y >= 14 && y <= 48) {
             if (x >= g_win_w - 44 && x <= g_win_w - 14) nb = 1;
@@ -2160,7 +2325,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (x >= g_win_w - 112 && x <= g_win_w - 82) nb = 2;
         }
         if (x > SIDEBAR_W && y > TOPBAR_H && !g_rows.empty()) {
-            float base_y = (float)TOPBAR_H + 1.0f + (g_search.empty() ? 62.0f : 8.0f) - g_scroll_vis.value;
+            auto ui_m = updater::get_cached();
+            float uoff = (ui_m.has_update || updater::state().installing.load()) ? 82.0f : 0.0f;
+            float base_y = (float)TOPBAR_H + 1.0f + uoff + (g_search.empty() ? 62.0f : 8.0f) - g_scroll_vis.value;
             for (size_t i = 0; i < g_rows.size(); ++i) {
                 if (g_rows[i].is_hdr) continue;
                 float ry = base_y + g_rows[i].y;
@@ -2203,12 +2370,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     render(); return 0;
                 }
             }
-            float fb_y = (float)g_win_h - 88.0f;
+            float fb_y = (float)g_win_h - 126.0f;
             if (y >= fb_y && y <= fb_y + 32.0f) {
+                auto u = updater::get_cached();
+                if (u.has_update) start_update_install();
+                else start_update_check(true);
+                render(); return 0;
+            }
+            if (y >= fb_y + 38.0f && y <= fb_y + 70.0f) {
                 g_cfg = cfg::Settings{}; save_live(L"Defaults restaurados");
                 SetTimer(hwnd, 1, g_frame_ms, nullptr); render(); return 0;
             }
-            if (y >= fb_y + 38.0f && y <= fb_y + 70.0f) {
+            if (y >= fb_y + 76.0f && y <= fb_y + 108.0f) {
                 ShellExecuteW(nullptr, nullptr, cfg::file_path().c_str(), nullptr, nullptr, SW_SHOWNORMAL); return 0;
             }
         }
@@ -2293,6 +2466,14 @@ int run_settings_module(HINSTANCE hi) {
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
     render();
+    // Silent background update check when opening Settings (cached 10 minutes)
+    if (g_cfg.auto_check_updates) {
+        ULONGLONG last_ms = 0;
+        { std::lock_guard<std::mutex> lk(updater::state().mtx); last_ms = updater::state().last_check_ms; }
+        if (last_ms == 0 || (GetTickCount64() - last_ms) > 10ULL * 60ULL * 1000ULL) {
+            start_update_check(false);
+        }
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
