@@ -86,3 +86,51 @@ Este documento preserva **todas las decisiones de diseño e invariantes** pedida
 - **Catálogo**: 3 de OpenCode Go (`5 horas`, `semanal`, `mensual`) + 4 de Antigravity (`gemini · semanal`, `gemini · 5 h`, `claude & gpt · sem`, `claude & gpt · 5 h`).
 - **Mejoras de `smooth`**: guard de 5% transcurrido antes de predecir agotamiento, marca vertical de tiempo transcurrido (`gone`) en cada barra del selector, y alertas únicas `turn()` (≥ 90% usado o renovado).
 - **Optimización**: `agy.exe` solo se ejecuta si hay un slot `ag-*` seleccionado.
+
+---
+
+## 7. `settings`, Estudio Visual de Media Pill, Temas A–Z y Feedback Privado
+- **Ventana redimensionable y maximizable**:
+  - Tamaño inicial **`1180×780`** (limitado al área útil del monitor), mínimo **`880×600`**, redimensionable desde los 8 bordes/esquinas (`WM_NCHITTEST` + grip inferior derecho) y maximizable (`□` o doble clic en barra superior).
+  - Contenido responsivo: ancho máximo centrado `1220 px` y grilla de temas que pasa automáticamente de **2 a 3 columnas** cuando el ancho de contenido es `>= 1040 px`.
+- **Jerarquía visual (Estudio v4)**:
+  - **3 capas de superficie** para evitar monotonía visual: lienzo profundo (`#0D0F15`), sidebar más oscura (`#090B10`), tarjetas elevadas (`#161A24`) con franja lateral + badge de ícono de color distinto por dominio (Portada celeste, Textos violeta, Botones esmeralda, Barrita cian, Letras ámbar, FFT rosa, Colores coral, Caja índigo, Visor turquesa) y pozos hundidos (`#0B0E15`) para controles segmentados y steppers.
+  - **Controles inconfundibles**: switches deslizantes reales para booleanos, barras segmentadas hundidas con pastilla activa para opciones exclusivas, steppers en caja con texto completo en español (**sin abreviaturas crípticas** como `Ic`, `Caj`, `S...`, `Gros.`).
+  - **Vista Previa Hero**: lienzo de estudio con grilla sutil, taskbar simulada (`Fondo: Auto / Oscuro / Claro`), botón `⇄ Otra canción` y pie integrado con controles directos de `Altura`, `Margen lateral` y `Espacio entre bloques`.
+- **Media Pill 100% personalizable + 47 temas A–Z**:
+  - Todo lo de Media Pill (Estudio + Galería A–Z + Guardar/Borrar presets propios + Sync GitHub) vive unificado en la sección **`Media Pill`**.
+  - **Regla de completitud**: cualquier tema oficial de `AudioBand/CommunityProfiles` (los 37 portados + presets Plasma + 4 showcase de visualizadores = **47 temas ordenados alfabéticamente A–Z**) se puede recrear manualmente desde el Estudio (orden/visibilidad/estilo/tamaño de botones `SPKNRL`, portada izq/centro/der + tamaño/radio/borde, tamaños de título/artista/tiempos, 5 ubicaciones de barrita interactiva, colores globales o elemento por elemento eligiendo `Seguir Global` / `Auto` / `Color de Portada` / `Color de Windows` / `Color Fijo`).
+  - **Previews deterministas de ejemplo**: tanto en **Galería A–Z** como en el **Buscador global**, cada tarjeta dibuja la vista previa fiel del tema usando canciones aleatorias de **Nene Malo**, **Los Nota Lokos**, **Pibes Chorros** y **El Retutu** (nunca depende de si hay música sonando).
+- **8 visualizadores FFT WASAPI (hasta 16 bandas)**:
+  - Estilos: `mirror`, `monstercat` (con picos con gravedad), `wave` (área suave), `dots`, `blocks` (LED EQ retro), `spine`, `ring` (radial estilo VisBubble) y `spectrum` (desde el centro).
+  - Ubicación: `right`, `left` o `behind` (ambiental detrás de toda la pill). En el Estudio cada una de las 8 tarjetas renderiza una miniatura viva del estilo.
+- **Interruptor maestro por módulo**:
+  - Banner grande al tope de `Media Pill`, `Volumen & OSD`, `Spotlight` y `Cuotas IA` para habilitar/deshabilitar el módulo entero en vivo. Al desactivarlo: se grisea y bloquea todo el contenido debajo, aparece badge `OFF` en la barra lateral y Windows recupera inmediatamente su comportamiento nativo (volumen/OSD original, tecla `Win` → Menú Inicio, bandeja sin íconos de Cuotas IA, sin Media Pill ni FFT).
+- **Bugs e Ideas (100% privado)**:
+  - **Cero telemetría, cero rastreo y cero datos personales** (ni rutas, ni nombre de usuario, ni envío en segundo plano). Solo abre plantillas oficiales de GitHub Issues en el navegador + botones locales de captura al portapapeles (*Capturar solo Media Pill* o *Recorte libre `Win+Shift+S`*) para pegar con `Ctrl+V`, y línea técnica opcional no personal visible antes de copiar.
+
+---
+
+## 8. Lecciones Técnicas Aprendidas (Win32 / Direct2D / MSVC / CI-CD)
+1. **Ciclo de vida COM/Direct2D al reabrir Settings en hilos separados (`0xc0000409`)**:
+   - `settings` corre en su propio hilo con `CoInitializeEx(COINIT_APARTMENTTHREADED)`. Si los objetos estáticos `g_surf` / `g_eng` (D2D/DWrite/WIC) quedan vivos tras `CoUninitialize()`, al abrir Settings por segunda vez se reusan proxies COM inválidos y el proceso crashea.
+   - **Regla**: siempre llamar `g_surf.reset_all(); g_eng.shutdown();` **antes** de `CoUninitialize()` al salir de `run_settings_module`.
+2. **Desbordes silenciosos en `swprintf_s` / `sprintf_s` bajo MSVC (`STATUS_STACK_BUFFER_OVERRUN`)**:
+   - Las funciones `_s` de MSVC disparan `__fastfail` (`0xc0000409`) cuando el texto formateado supera el tamaño del buffer (ej. un texto de 79 caracteres en `wchar_t buf[64]`).
+   - **Regla**: dimensionar con holgura todos los buffers de etiquetas UI (`[160]`+) y auditar longitudes máximas tras cada cambio de copy.
+3. **Cálculo de `g_scroll_max` en viewports con encabezado scrolleable**:
+   - Si el encabezado de sección (`hdr_off`) scrollea junto con el contenido dentro del mismo viewport clipeado, omitir `hdr_off` en `g_scroll_max` recorta exactamente los últimos `~hdr_off` píxeles del final de cada sección.
+   - **Regla**: `g_scroll_max = std::max(0.0f, hdr_off + content_h + bottom_pad - view_h)`.
+4. **Ventanas Win32 sin bordes redimensionables + maximizables en Direct2D**:
+   - Usar `WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU` + `CS_DBLCLKS`.
+   - En `WM_NCCALCSIZE` (con `wp == TRUE`), devolver `0` y, si `IsZoomed(hwnd)`, ajustar `ncp->rgrc[0]` a `MONITORINFO.rcWork` para no quedar debajo de la barra de tareas.
+   - En `WM_SIZE`, llamar `g_surf.resize(nw, nh)`, quitar esquinas redondeadas (`DWMWCP_DONOTROUND`, `r_card = 0`) cuando está maximizada y recalcular `rebuild_layout()`.
+5. **Inno Setup 6 y acentos UTF-8**:
+   - Inno Setup NO interpreta escapes estilo C (`\u00e1`) y los muestra literales en el instalador. Guardar `installer/cplusplushell.iss` en **UTF-8 con BOM** y caracteres literales (`automáticamente`).
+6. **CI/CD automático con auto-versionado y auto-tag (`.github/workflows/release.yml`)**:
+   - `build.ps1` localiza `vcvars64.bat` vía `vswhere.exe` (compatible tanto con VS Build Tools local como con `windows-latest` en GitHub Actions).
+   - El workflow calcula SemVer según Conventional Commits (`fix:` patch, `feat:` minor, `BREAKING CHANGE`/`!:` major), evita duplicados si `HEAD` ya tiene tag `v*.*.*`, genera `cplusplushell-Setup-vX.Y.Z.exe` + `cplusplushell-portable-vX.Y.Z.zip` + `SHA256SUMS.txt`, pushea el tag y crea el GitHub Release.
+   - `paths-ignore` excluye `docs/**`, `README.md`, `LICENSE` y `.github/ISSUE_TEMPLATE/**` para que commits de documentación no disparen releases innecesarios.
+7. **Verificación E2E y visual (`scripts/verify-e2e.ps1`)**:
+   - Verificar siempre la UI con capturas reales sin ventanas superpuestas (normal + maximizado) además de los 39 checks automatizados.
+   - En PowerShell, un script que termina con éxito sin `exit 0` explícito puede dejar un `$LASTEXITCODE` previo de un comando nativo anterior; validar siempre la salida real o salir explícitamente.
